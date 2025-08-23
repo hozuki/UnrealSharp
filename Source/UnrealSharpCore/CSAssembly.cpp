@@ -37,7 +37,7 @@ FCSAssembly::FCSAssembly(const FString& InAssemblyPath)
 
 bool FCSAssembly::LoadAssembly(bool bisCollectible)
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("FCSAssembly::LoadAssembly: " + AssemblyName.ToString())));
+	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("FCSAssembly::LoadAssembly: ") + AssemblyName.ToString()));
 	
 	if (IsValidAssembly())
 	{
@@ -183,7 +183,7 @@ bool FCSAssembly::ProcessMetadata()
 
 bool FCSAssembly::UnloadAssembly()
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("FCSAssembly::UnloadAssembly: " + AssemblyName.ToString())));
+	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("FCSAssembly::UnloadAssembly: ") + AssemblyName.ToString()));
 	
 	for (TSharedPtr<FGCHandle>& Handle : AllocatedHandles)
 	{

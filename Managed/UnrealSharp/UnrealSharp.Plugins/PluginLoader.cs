@@ -29,7 +29,8 @@ public static class PluginLoader
                 return loadedPlugin.WeakRefAssembly;
             }
 
-            var pluginLoadContext = new PluginLoadContext(new AssemblyDependencyResolver(assemblyPath), isCollectible);
+            var assemblyResolver = AssemblyResolver.CreateSimpleAssemblyResolver(assemblyPath);
+            var pluginLoadContext = new PluginLoadContext(assemblyResolver, isCollectible);
             var weakRefPluginLoadContext = new WeakReference(pluginLoadContext);
 
             var plugin = new Plugin(assemblyName, weakRefPluginLoadContext, assemblyPath);

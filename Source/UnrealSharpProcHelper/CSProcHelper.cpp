@@ -5,6 +5,8 @@
 #include "Interfaces/IPluginManager.h"
 #include "Misc/MessageDialog.h"
 
+#if WITH_EDITOR
+
 bool FCSProcHelper::InvokeCommand(const FString& ProgramPath, const FString& Arguments, int32& OutReturnCode, FString& Output, const FString* InWorkingDirectory)
 {
 	double StartTime = FPlatformTime::Seconds();
@@ -92,6 +94,102 @@ bool FCSProcHelper::InvokeUnrealSharpBuildTool(const FString& BuildAction, const
 	return InvokeCommand(DotNetPath, Args, ReturnCode, Output, &WorkingDirectory);
 }
 
+#endif
+
+#if WITH_SHIPPED_DOTNET
+
+void FCSProcHelper::NormalizeWindowsPathSlashes(FString& InOutFileOrDirPath)
+{
+#if PLATFORM_WINDOWS
+	InOutFileOrDirPath.ReplaceCharInline(TEXT('/'), TEXT('\\'));
+#endif
+}
+
+const TCHAR* FCSProcHelper::GetPathDelimiter()
+{
+#if PLATFORM_WINDOWS
+	return TEXT(";");
+#else
+	return TEXT(":");
+#endif
+}
+
+TCHAR FCSProcHelper::GetPathDelimiterChar()
+{
+#if PLATFORM_WINDOWS
+	return TEXT(';');
+#else
+	return TEXT(':');
+#endif
+}
+
+const FString& FCSProcHelper::GetCoreClrDllName()
+{
+	static FString DllName =
+#if PLATFORM_WINDOWS
+	"coreclr.dll"
+#elif PLATFORM_MAC
+	"libcoreclr.dylib"
+#elif PLATFORM_LINUX
+	"libcoreclr.so"
+#else
+#if WITH_MONO
+#if PLATFORM_ANDROID
+	"libmonosgen-2.0.so"
+#elif PLATFORM_IOS || PLATFORM_TVOS || PLATFORM_VISIONOS
+	"libmonosgen-2.0.dylib"
+#else
+#error Unsupported platform
+#endif
+#else
+#error Unsupported platform
+#endif
+#endif
+	;
+
+	return DllName;
+}
+
+FString FCSProcHelper::GetCoreClrDllPath()
+{
+	FString CoreClrDir = GetCoreClrDirectory();
+	FString CoreClrLibPath = FPaths::Combine(CoreClrDir, GetCoreClrDllName());
+	return CoreClrLibPath;
+}
+
+FString FCSProcHelper::GetCoreClrDirectory()
+{
+	static FString PlatformDirName = GetRuntimeIdentifier();
+
+	FString LibsDir = FPaths::Combine(GetPluginDirectory(), "Binaries", "Runtime", "Game", PlatformDirName);
+	return LibsDir;
+}
+
+const TCHAR* FCSProcHelper::GetRuntimeIdentifier()
+{
+	return
+#if PLATFORM_WINDOWS
+	TEXT("win-x64")
+#elif PLATFORM_MAC_ARM64
+	TEXT("osx-arm64")
+#elif PLATFORM_MAC
+	TEXT("osx-x64")
+#elif PLATFORM_ANDROID_ARM64
+	TEXT("android-arm64")
+#elif PLATFORM_ANDROID_X64
+	TEXT("android-x64")
+#elif PLATFORM_LINUXARM64
+	TEXT("linux-arm64")
+#elif PLATFORM_LINUX
+	TEXT("linux-x64")
+#else
+#error Unsupported platform
+#endif
+	;
+}
+
+#else
+
 FString FCSProcHelper::GetLatestHostFxrPath()
 {
 	FString DotNetRoot = GetDotNetDirectory();
@@ -145,6 +243,8 @@ FString FCSProcHelper::GetRuntimeHostPath()
 #endif
 }
 
+#endif
+
 FString FCSProcHelper::GetPathToSolution()
 {
 	static FString SolutionPath = GetScriptFolderDirectory() / GetUserManagedProjectName() + ".sln";
@@ -182,6 +282,22 @@ FString FCSProcHelper::GetRuntimeConfigPath()
 
 FString FCSProcHelper::GetUserAssemblyDirectory()
 {
+	// TODO: remove this hack
+// #if WITH_SHIPPED_DOTNET
+// 	static bool bIsEditorRunningAsGame = true;
+// #else
+// 	static bool bIsEditorRunningAsGame = false;
+// #endif
+//
+// 	if (bIsEditorRunningAsGame)
+// 	{
+// 		return FPaths::Combine(GetPluginDirectory(), "Binaries", "Managed");
+// 	}
+// 	else
+// 	{
+// 		return FPaths::Combine(FPaths::ProjectDir(), "Binaries", "Managed");
+// 	}
+
 	return FPaths::Combine(FPaths::ProjectDir(), "Binaries", "Managed");
 }
 
@@ -282,8 +398,13 @@ FString FCSProcHelper::GetUnrealSharpBuildToolPath()
 	return FPaths::ConvertRelativePathToFull(GetPluginAssembliesPath() / "UnrealSharpBuildTool.dll");
 }
 
+#if WITH_EDITOR
+
 FString FCSProcHelper::GetDotNetDirectory()
 {
+#if WITH_SHIPPED_DOTNET
+	// TODO
+#else
 	const FString PathVariable = FPlatformMisc::GetEnvironmentVariable(TEXT("PATH"));
 
 	TArray<FString> Paths;
@@ -311,16 +432,23 @@ FString FCSProcHelper::GetDotNetDirectory()
 		return Path;
 	}
 	return "";
+#endif
 }
 
 FString FCSProcHelper::GetDotNetExecutablePath()
 {
+#if WITH_SHIPPED_DOTNET
+	// TODO
+#else
 #if defined(_WIN32)
 	return GetDotNetDirectory() + "dotnet.exe";
 #else
 	return GetDotNetDirectory() + "dotnet";
 #endif
+#endif
 }
+
+#endif
 
 FString& FCSProcHelper::GetPluginDirectory()
 {

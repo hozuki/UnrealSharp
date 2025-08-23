@@ -174,12 +174,57 @@ void UCSManager::Initialize()
 
 bool UCSManager::InitializeRuntime()
 {
+#if WITH_SHIPPED_DOTNET
+	if (!CoreClrBinding.Initialize())
+	{
+		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to load Runtime Host"));
+		return false;
+	}
+#else
 	if (!LoadRuntimeHost())
 	{
 		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to load Runtime Host"));
 		return false;
 	}
-	
+#endif
+
+	FInitializeRuntimeHost InitializeUnrealSharp = nullptr;
+
+#if WITH_SHIPPED_DOTNET && WITH_MONO
+	const FString EntryPointClassName = TEXT("UnrealSharp.Plugins.Main");
+#else
+	const FString EntryPointClassName = TEXT("UnrealSharp.Plugins.Main, UnrealSharp.Plugins");
+#endif
+	const FString EntryPointFunctionName = TEXT("InitializeUnrealSharp");
+
+	FString UnrealSharpLibraryAssembly = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUnrealSharpPluginsPath());
+	FString UserWorkingDirectory = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory());
+
+	FCSProcHelper::NormalizeWindowsPathSlashes(UnrealSharpLibraryAssembly);
+	FCSProcHelper::NormalizeWindowsPathSlashes(UserWorkingDirectory);
+
+#if WITH_SHIPPED_DOTNET
+	CoreClrInstance = MakeUnique<FCoreClrInstance>(CoreClrBinding);
+
+	if (CoreClrInstance->Initialize() != 0)
+	{
+		CoreClrInstance.Reset();
+		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to initialize Runtime Host"));
+		return false;
+	}
+
+	int32 ErrorCode = CoreClrInstance->LoadAssemblyAndGetFunctionPointer(
+		*UnrealSharpLibraryAssembly,
+		*EntryPointClassName,
+		*EntryPointFunctionName,
+		reinterpret_cast<void**>(&InitializeUnrealSharp));
+	if (ErrorCode != 0)
+	{
+		UE_LOGFMT(LogUnrealSharp, Fatal, "Failed to load assembly: {0}", ErrorCode);
+		CoreClrInstance.Reset();
+		return false;
+	}
+#else
 	load_assembly_and_get_function_pointer_fn LoadAssemblyAndGetFunctionPointer;
 	
 #if WITH_EDITOR
@@ -195,14 +240,6 @@ bool UCSManager::InitializeRuntime()
 	}
 
 	// Load assembly and get function pointer.
-	FInitializeRuntimeHost InitializeUnrealSharp = nullptr;
-	
-	const FString EntryPointClassName = TEXT("UnrealSharp.Plugins.Main, UnrealSharp.Plugins");
-	const FString EntryPointFunctionName = TEXT("InitializeUnrealSharp");
-
-	const FString UnrealSharpLibraryAssembly = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUnrealSharpPluginsPath());
-	const FString UserWorkingDirectory = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory());
-
 	const int32 ErrorCode = LoadAssemblyAndGetFunctionPointer(PLATFORM_STRING(*UnrealSharpLibraryAssembly),
 		PLATFORM_STRING(*EntryPointClassName),
 		PLATFORM_STRING(*EntryPointFunctionName),
@@ -215,7 +252,14 @@ bool UCSManager::InitializeRuntime()
 		UE_LOGFMT(LogUnrealSharp, Fatal, "Failed to load assembly: {0}", ErrorCode);
 		return false;
 	}
-	
+#endif
+
+	if (InitializeUnrealSharp == nullptr)
+	{
+		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to create function pointer for function '%s' in '%s'!"), *EntryPointFunctionName, *EntryPointClassName);
+		return false;
+	}
+
 	// Entry point to C# to initialize UnrealSharp
 	if (!InitializeUnrealSharp(*UserWorkingDirectory,
 		*UnrealSharpLibraryAssembly,
@@ -230,6 +274,7 @@ bool UCSManager::InitializeRuntime()
 	return true;
 }
 
+#if !WITH_SHIPPED_DOTNET
 bool UCSManager::LoadRuntimeHost()
 {
 	const FString RuntimeHostPath = FCSProcHelper::GetRuntimeHostPath();
@@ -272,6 +317,7 @@ bool UCSManager::LoadRuntimeHost()
 
 	return Hostfxr_Initialize_For_Dotnet_Command_Line && Hostfxr_Get_Runtime_Delegate && Hostfxr_Close && Hostfxr_Initialize_For_Runtime_Config;
 }
+#endif
 
 bool UCSManager::LoadUserAssemblies()
 {
@@ -295,6 +341,243 @@ bool UCSManager::LoadUserAssemblies()
 	OnAssembliesLoaded.Broadcast();
 	return true;
 }
+
+#if WITH_SHIPPED_DOTNET
+
+bool UCSManager::FCoreClrBinding::Initialize()
+{
+	FString RuntimeHostPath = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDllPath());
+
+	if (!FPaths::FileExists(RuntimeHostPath))
+	{
+		UE_LOG(LogUnrealSharp, Error, TEXT("Couldn't find coreclr.dll at %s"), *RuntimeHostPath);
+		return false;
+	}
+
+	RuntimeHost = FPlatformProcess::GetDllHandle(*RuntimeHostPath);
+
+	if (RuntimeHost == nullptr)
+	{
+		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to get the RuntimeHost DLL handle!"));
+		return false;
+	}
+
+	void* Func = nullptr;
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_initialize"));
+	Coreclr_Initialize = static_cast<coreclr_initialize_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_set_error_writer"));
+	Coreclr_Set_Error_Writer = static_cast<coreclr_set_error_writer_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_shutdown_2"));
+	Coreclr_Shutdown_2 = static_cast<coreclr_shutdown_2_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_create_delegate"));
+	Coreclr_Create_Delegate = static_cast<coreclr_create_delegate_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_execute_assembly"));
+	Coreclr_Execute_Assembly = static_cast<coreclr_execute_assembly_ptr>(Func);
+
+	return Coreclr_Initialize && Coreclr_Shutdown_2 && Coreclr_Create_Delegate && Coreclr_Execute_Assembly;
+}
+
+UCSManager::FCoreClrInstance::FCoreClrInstance(const FCoreClrBinding& InBinding)
+	: Binding(InBinding)
+{
+}
+
+UCSManager::FCoreClrInstance::~FCoreClrInstance()
+{
+	if (IsValid())
+	{
+		Shutdown();
+	}
+}
+
+int32 UCSManager::FCoreClrInstance::Initialize()
+{
+	// https://stackoverflow.com/questions/69817006/what-parameters-to-call-coreclr-initialize-with
+	// https://learn.microsoft.com/en-us/dotnet/core/dependency-loading/default-probing
+	// https://stackoverflow.com/questions/78419370/embedding-modern-net-mono-in-a-native-application
+	// These properties can be accessed in .NET with AppContext class.
+	static const char* PropertyNameMapping[] =
+	{
+		"TRUSTED_PLATFORM_ASSEMBLIES",
+		"NATIVE_DLL_SEARCH_DIRECTORIES",
+		"PLATFORM_RESOURCE_ROOTS",
+		"APP_CONTEXT_BASE_DIRECTORY",
+		"APP_PATHS",
+		"RUNTIME_IDENTIFIER",
+	};
+	constexpr int32 PropertyCount = UE_ARRAY_COUNT(PropertyNameMapping);
+
+	if (Binding.Coreclr_Set_Error_Writer != nullptr)
+	{
+		Binding.Coreclr_Set_Error_Writer(&FCoreClrInstance::OnError);
+	}
+
+	TArray<FAnsiString> PropValueArray;
+
+	{
+		const TCHAR* PathDelim = FCSProcHelper::GetPathDelimiter();
+
+		// TRUSTED_PLATFORM_ASSEMBLIES
+		{
+			FString BaseDir = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory());
+
+			IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+			// DLLs are flattened by default, so no need to recursively find files
+			TArray<FString> FoundFiles;
+			PlatformFile.FindFiles(FoundFiles, *BaseDir, TEXT(".dll"));
+
+			for (FString& FileName : FoundFiles)
+			{
+				FCSProcHelper::NormalizeWindowsPathSlashes(FileName);
+			}
+
+			FString Value = FString::Join(FoundFiles, PathDelim);
+			PropValueArray.Add(TCHAR_TO_ANSI(*Value));
+		}
+
+		// NATIVE_DLL_SEARCH_DIRECTORIES
+		{
+			TArray<FString> SearchDirs;
+
+			SearchDirs.Add(FPaths::GetPath(FPlatformProcess::ExecutablePath()));
+			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory()));
+			// TODO: add other search dirs according to settings
+
+			for (FString& DirName : SearchDirs)
+			{
+				FCSProcHelper::NormalizeWindowsPathSlashes(DirName);
+			}
+
+			FString Value = FString::Join(SearchDirs, PathDelim);
+			PropValueArray.Add(TCHAR_TO_ANSI(*Value));
+		}
+
+		// PLATFORM_RESOURCE_ROOTS
+		{
+			TArray<FString> SearchDirs;
+
+			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory()));
+			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory()));
+
+			for (FString& DirName : SearchDirs)
+			{
+				FCSProcHelper::NormalizeWindowsPathSlashes(DirName);
+			}
+
+			FString Value = FString::Join(SearchDirs, PathDelim);
+			PropValueArray.Add(TCHAR_TO_ANSI(*Value));
+		}
+
+		// APP_CONTEXT_BASE_DIRECTORY
+		{
+			FString Dir = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory());
+			FCSProcHelper::NormalizeWindowsPathSlashes(Dir);
+			PropValueArray.Add(TCHAR_TO_ANSI(*Dir));
+		}
+
+		// APP_PATHS
+		{
+			TArray<FString> SearchDirs;
+			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory()));
+			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory()));
+
+			for (FString& DirName : SearchDirs)
+			{
+				FCSProcHelper::NormalizeWindowsPathSlashes(DirName);
+			}
+
+			FString Value = FString::Join(SearchDirs, PathDelim);
+			PropValueArray.Add(TCHAR_TO_ANSI(*Value));
+		}
+
+		// RUNTIME_IDENTIFIER
+		PropValueArray.Add(TCHAR_TO_ANSI(FCSProcHelper::GetRuntimeIdentifier()));
+	}
+
+	check(PropValueArray.Num() == PropertyCount);
+	
+	TArray<const ANSICHAR*> RawPropValuePtrs;
+	RawPropValuePtrs.Reserve(PropertyCount);
+
+	for (const FAnsiString& PropValue : PropValueArray)
+	{
+		const ANSICHAR* PropValuePtr = *PropValue;
+		RawPropValuePtrs.Add(PropValuePtr);
+	}
+
+	FString ExePath = FPlatformProcess::ExecutablePath();
+	int32 HR = Binding.Coreclr_Initialize(
+		TCHAR_TO_ANSI(*ExePath),
+		"UnrealSharpDomain0",
+		PropertyCount,
+		PropertyNameMapping,
+		RawPropValuePtrs.GetData(),
+		&HostHandle,
+		&DomainId
+	);
+
+	if (HR == 0)
+	{
+		bIsInitialized = true;
+	}
+	else
+	{
+		HostHandle = nullptr;
+		DomainId = 0;
+	}
+
+#if !UE_BUILD_SHIPPING
+	UE_LOG(LogUnrealSharp, Log, TEXT("CoreCLR initialization returned: %d, HostHandle: 0x%p, DomainID: %u"), HR, HostHandle, DomainId);
+#endif
+
+	return HR;
+}
+
+int32 UCSManager::FCoreClrInstance::Shutdown()
+{
+	if (!IsValid())
+	{
+		return 0;
+	}
+
+	int32 ExitCode = 0;
+	int32 HR = Binding.Coreclr_Shutdown_2(HostHandle, DomainId, &ExitCode);
+
+	HostHandle = nullptr;
+	DomainId = 0;
+	bIsInitialized = false;
+
+	return HR;
+}
+
+int32 UCSManager::FCoreClrInstance::LoadAssemblyAndGetFunctionPointer(const TCHAR* AssemblyPath, const TCHAR* TypeName, const TCHAR* MethodName, void** OutDelegate) const
+{
+	if (!IsValid())
+	{
+		return -1;
+	}
+
+ 	FString AssumedAssemblyName = FPaths::GetBaseFilename(AssemblyPath);
+
+#if !UE_BUILD_SHIPPING
+ 	UE_LOG(LogUnrealSharp, Log, TEXT("Loading assembly delegate: %s, %s, %s"), *AssumedAssemblyName, TypeName, MethodName);
+#endif
+
+	return Binding.Coreclr_Create_Delegate(HostHandle, DomainId, TCHAR_TO_ANSI(*AssumedAssemblyName), TCHAR_TO_ANSI(TypeName), TCHAR_TO_ANSI(MethodName), OutDelegate);
+}
+
+void UCSManager::FCoreClrInstance::OnError(const char* Message)
+{
+	FString Msg = ANSI_TO_TCHAR(Message);
+	UE_LOG(LogUnrealSharp, Error, TEXT("[CoreClr] %s"), *Msg);
+}
+
+#else
 
 load_assembly_and_get_function_pointer_fn UCSManager::InitializeHostfxr() const
 {
@@ -387,6 +670,8 @@ load_assembly_and_get_function_pointer_fn UCSManager::InitializeHostfxrSelfConta
 	return (load_assembly_and_get_function_pointer_fn)Load_Assembly_And_Get_Function_Pointer;
 #endif
 }
+
+#endif
 
 TSharedPtr<FCSAssembly> UCSManager::LoadAssemblyByPath(const FString& AssemblyPath, bool bIsCollectible)
 {

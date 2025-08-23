@@ -1,7 +1,12 @@
 ﻿#pragma once
 
+#include "CoreMinimal.h"
+#if WITH_SHIPPED_DOTNET
+#include <coreclrhost.h>
+#else
 #include <coreclr_delegates.h>
 #include <hostfxr.h>
+#endif
 #include "CSAssembly.h"
 #include "CSManagedCallbacksCache.h"
 #include "CSManager.generated.h"
@@ -89,10 +94,14 @@ private:
 
 	void Initialize();
 
+#if !WITH_SHIPPED_DOTNET
 	load_assembly_and_get_function_pointer_fn InitializeHostfxr() const;
 	load_assembly_and_get_function_pointer_fn InitializeHostfxrSelfContained() const;
-	
+#endif
+
+#if !WITH_SHIPPED_DOTNET
 	bool LoadRuntimeHost();
+#endif
 	bool InitializeRuntime();
 
 	bool LoadUserAssemblies();
@@ -130,12 +139,67 @@ private:
 	FCSManagedPluginCallbacks ManagedPluginsCallbacks;
 	
 	//.NET Core Host API
+#if WITH_SHIPPED_DOTNET
+	class FCoreClrBinding
+	{
+	public:
+		bool Initialize();
+
+	public:
+		void* RuntimeHost = nullptr;
+		coreclr_initialize_ptr Coreclr_Initialize = nullptr;
+		coreclr_set_error_writer_ptr Coreclr_Set_Error_Writer = nullptr; // note: can be null
+		coreclr_shutdown_2_ptr Coreclr_Shutdown_2 = nullptr;
+		coreclr_create_delegate_ptr Coreclr_Create_Delegate = nullptr;
+		coreclr_execute_assembly_ptr Coreclr_Execute_Assembly = nullptr;
+	};
+
+	FCoreClrBinding CoreClrBinding;
+
+	class FCoreClrInstance
+	{
+	public:
+		explicit FCoreClrInstance(const FCoreClrBinding& InBinding);
+		~FCoreClrInstance();
+
+		int32 Initialize();
+		int32 Shutdown();
+
+		int32 LoadAssemblyAndGetFunctionPointer(const TCHAR* AssemblyPath, const TCHAR* TypeName, const TCHAR* MethodName, void** OutDelegate) const;
+
+	private:
+		bool IsValid() const
+		{
+			bool bHasValidHost = true;
+
+			// Currently (.NET 9) Mono does not use arguments HostHandle and DomainId,
+			// so they are zero even if initialization is successful.
+#if !WITH_MONO
+			bHasValidHost = HostHandle != nullptr;
+#endif
+
+			return bHasValidHost && bIsInitialized;
+		}
+
+		static void OnError(const char* Message);
+
+		const FCoreClrBinding& Binding;
+		void* HostHandle = nullptr;
+		uint32 DomainId = 0;
+		bool bIsInitialized = false;
+	};
+
+	TUniquePtr<FCoreClrInstance> CoreClrInstance;
+#else
 	hostfxr_initialize_for_dotnet_command_line_fn Hostfxr_Initialize_For_Dotnet_Command_Line = nullptr;
 	hostfxr_initialize_for_runtime_config_fn Hostfxr_Initialize_For_Runtime_Config = nullptr;
 	hostfxr_get_runtime_delegate_fn Hostfxr_Get_Runtime_Delegate = nullptr;
 	hostfxr_close_fn Hostfxr_Close = nullptr;
+#endif
 
+#if !WITH_SHIPPED_DOTNET
 	void* RuntimeHost = nullptr;
+#endif
 	void* UnrealSharpLibraryDLL = nullptr;
 	void* UserScriptsDLL = nullptr;
 	//End

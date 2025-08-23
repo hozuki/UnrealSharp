@@ -17,17 +17,24 @@ enum class EDotNetBuildConfiguration : uint64
 	Publish,
 };
 
+#if !WITH_SHIPPED_DOTNET
 #define HOSTFXR_WINDOWS "hostfxr.dll"
 #define HOSTFXR_MAC "libhostfxr.dylib"
 #define HOSTFXR_LINUX "libhostfxr.so"
+#endif
 #define DOTNET_MAJOR_VERSION "9.0.0"
 
 class UNREALSHARPPROCHELPER_API FCSProcHelper final
 {
 public:
+
+#if WITH_EDITOR
 	
 	static bool InvokeCommand(const FString& ProgramPath, const FString& Arguments, int32& OutReturnCode, FString& Output, const FString* InWorkingDirectory = nullptr);
+
 	static bool InvokeUnrealSharpBuildTool(const FString& BuildAction, const TMap<FString, FString>& AdditionalArguments = TMap<FString, FString>());
+
+#endif
 	
 	static FString GetRuntimeConfigPath();
 	
@@ -56,11 +63,15 @@ public:
 	// Path to all assembly directories in /Binaries/Managed
 	static void GetAllAssemblyPaths(TArray<FString>& AssemblyPaths);
 
+#if WITH_EDITOR
+
 	// Path to the .NET runtime root. Only really works in editor, since players don't have the .NET runtime.
 	static FString GetDotNetDirectory();
 
 	// Path to the .NET executable. Only really works in editor, since players don't have the .NET runtime.
 	static FString GetDotNetExecutablePath();
+
+#endif
 
 	// Path to the UnrealSharp plugin directory.
 	static FString& GetPluginDirectory();
@@ -80,11 +91,31 @@ public:
 	// Get the name of the current managed version of the project
 	static FString GetUserManagedProjectName();
 
+#if WITH_SHIPPED_DOTNET
+
+	static void NormalizeWindowsPathSlashes(FString& InOutFileOrDirPath);
+
+	static const TCHAR* GetPathDelimiter();
+
+	static TCHAR GetPathDelimiterChar();
+
+	static const FString& GetCoreClrDllName();
+
+	static FString GetCoreClrDllPath();
+
+	static FString GetCoreClrDirectory();
+
+	static const TCHAR* GetRuntimeIdentifier();
+
+#else
+
 	// Path to the latest installed hostfxr version
 	static FString GetLatestHostFxrPath();
 
 	// Path to the runtime host. This is different in editor/builds.
 	static FString GetRuntimeHostPath();
+
+#endif
 
 	// Path to the C# solution file.
 	static FString GetPathToSolution();

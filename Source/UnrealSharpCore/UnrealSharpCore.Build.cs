@@ -24,6 +24,7 @@ public class UnrealSharpCore : ModuleRules
 			new string[]
 			{
 				"Core",
+				"UnrealSharpProcHelper",
 			}
 			);
 		
@@ -39,8 +40,7 @@ public class UnrealSharpCore : ModuleRules
 				"Json", 
 				"Projects",
 				"UMG", 
-				"DeveloperSettings", 
-				"UnrealSharpProcHelper", 
+				"DeveloperSettings",
 				"EnhancedInput", 
 				"UnrealSharpUtilities",
 				"GameplayTags", 
