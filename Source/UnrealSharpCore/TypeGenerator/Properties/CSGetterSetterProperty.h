@@ -5,18 +5,52 @@
 #include "CoreMinimal.h"
 
 class UCSUnrealSharpSettings;
+
+#if __cplusplus < 202000 || (PLATFORM_ANDROID)
+
+template <typename T, typename TV = void>
+struct TCSValidProperty_StaticClassHelper
+{
+    static constexpr bool Value = false;
+};
+
+template <typename T>
+struct TCSValidProperty_StaticClassHelper<T, std::enable_if_t<std::is_same_v<std::invoke_result_t<decltype(&T::StaticClass)>, FFieldClass*>>>
+{
+    static constexpr bool Value = true;
+};
+
+template <typename T>
+struct TCSValidProperty
+{
+    using PropertyBaseClass = std::enable_if_t<
+        std::is_base_of_v<FProperty, T>
+        && std::is_constructible_v<T, FFieldVariant, FName, EObjectFlags>
+        && TCSValidProperty_StaticClassHelper<T>::Value,
+    T>;
+};
+
+#else   
+
 template <typename T>
 concept ValidProperty = std::derived_from<T, FProperty>
 	&& std::constructible_from<T, FFieldVariant, FName, EObjectFlags>
 	&& requires	{
 		{ T::StaticClass() } -> std::same_as<FFieldClass*>;
 	};
+#endif
 
 /**
  * 
  */
+#if __cplusplus < 202000 || (PLATFORM_ANDROID)
+template <typename T, typename PropertyBaseClass = typename TCSValidProperty<T>::PropertyBaseClass>
+class TCSGetterSetterProperty : public PropertyBaseClass
+#else
 template <ValidProperty PropertyBaseClass>
-class  TCSGetterSetterProperty : public PropertyBaseClass {
+class TCSGetterSetterProperty : public PropertyBaseClass
+#endif
+{
 public:
     TCSGetterSetterProperty(FFieldVariant InOwner, FName InName, EObjectFlags InFlags, UFunction* InSetterFunc, UFunction* InGetterFunc) : PropertyBaseClass(InOwner, InName, InFlags), SetterFunc(MoveTemp(InSetterFunc)), GetterFunc(MoveTemp(InGetterFunc)) {
     }

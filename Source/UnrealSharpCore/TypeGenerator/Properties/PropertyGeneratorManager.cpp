@@ -21,8 +21,13 @@ static TTuple<UFunction*, UFunction*> GetGetterAndSetterMethods(UField* Outer, c
 	};
 }
 
+#if __cplusplus < 202000 || (PLATFORM_ANDROID)
+template <typename T, typename PropertyBaseClass = typename TCSValidProperty<T>::PropertyBaseClass>
+class TCSPropertyInitializer : public ICSPropertyInitializer
+#else
 template <ValidProperty T>
 class TCSPropertyInitializer : public ICSPropertyInitializer
+#endif
 {
 public:
 	virtual FProperty* ConstructProperty(UField* Outer, FName PropertyName, const FCSPropertyMetaData& PropertyMetaData) const override
@@ -44,7 +49,11 @@ public:
 	}
 };
 
+#if __cplusplus < 202000 || (PLATFORM_ANDROID)
+template <typename T, typename PropertyBaseClass = typename TCSValidProperty<T>::PropertyBaseClass>
+#else
 template <ValidProperty T>
+#endif
 static void AddPropertyInitializer(TMap<FName, TSharedRef<ICSPropertyInitializer>>& PropertyInitializers)
 {
 	FFieldClass* FieldClass = T::StaticClass();

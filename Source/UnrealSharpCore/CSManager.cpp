@@ -28,7 +28,7 @@
 	#define PLATFORM_STRING(string) TCHAR_TO_ANSI(string)
 #endif
 
-#ifdef __clang__
+#if defined(__clang__) && !PLATFORM_ANDROID
 #pragma clang diagnostic ignored "-Wdangling-assignment"
 #endif
 
@@ -371,19 +371,19 @@ bool UCSManager::FCoreClrBinding::Initialize()
 	void* Func = nullptr;
 
 	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_initialize"));
-	Coreclr_Initialize = static_cast<coreclr_initialize_ptr>(Func);
+	Coreclr_Initialize = reinterpret_cast<coreclr_initialize_ptr>(Func);
 
 	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_set_error_writer"));
-	Coreclr_Set_Error_Writer = static_cast<coreclr_set_error_writer_ptr>(Func);
+	Coreclr_Set_Error_Writer = reinterpret_cast<coreclr_set_error_writer_ptr>(Func);
 
 	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_shutdown_2"));
-	Coreclr_Shutdown_2 = static_cast<coreclr_shutdown_2_ptr>(Func);
+	Coreclr_Shutdown_2 = reinterpret_cast<coreclr_shutdown_2_ptr>(Func);
 
 	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_create_delegate"));
-	Coreclr_Create_Delegate = static_cast<coreclr_create_delegate_ptr>(Func);
+	Coreclr_Create_Delegate = reinterpret_cast<coreclr_create_delegate_ptr>(Func);
 
 	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_execute_assembly"));
-	Coreclr_Execute_Assembly = static_cast<coreclr_execute_assembly_ptr>(Func);
+	Coreclr_Execute_Assembly = reinterpret_cast<coreclr_execute_assembly_ptr>(Func);
 
 	return Coreclr_Initialize && Coreclr_Shutdown_2 && Coreclr_Create_Delegate && Coreclr_Execute_Assembly;
 }
