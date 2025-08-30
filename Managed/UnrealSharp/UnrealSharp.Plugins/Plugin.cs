@@ -1,43 +1,46 @@
 ﻿using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
 using UnrealSharp.Engine.Core.Modules;
 
 namespace UnrealSharp.Plugins;
 
 public class Plugin
 {
-    public Plugin(AssemblyName assemblyName, WeakReference weakRefLoadContext, string assemblyPath)
+    public Plugin(AssemblyName assemblyName, bool isCollectible, string assemblyPath)
     {
         AssemblyName = assemblyName;
-        WeakRefLoadContext = weakRefLoadContext;
         AssemblyPath = assemblyPath;
+        
+        string pluginLoadContextName = assemblyName.Name! + "_AssemblyLoadContext";
+        LoadContext = new PluginLoadContext(pluginLoadContextName, new AssemblyDependencyResolver(assemblyPath), isCollectible);
+        WeakRefLoadContext = new WeakReference(LoadContext);
     }
     
     public AssemblyName AssemblyName { get; }
     public string AssemblyPath;
     
-    public WeakReference? WeakRefLoadContext { get; }
+    public PluginLoadContext? LoadContext { get; private set; }
+    public WeakReference? WeakRefLoadContext { get ; }
+    
     public WeakReference? WeakRefAssembly { get; private set; }
+    public List<IModuleInterface> ModuleInterfaces { get; } = [];
 
-    private readonly List<IModuleInterface>? _moduleInterfaces = [];
-    public IReadOnlyList<IModuleInterface>? ModuleInterfaces => _moduleInterfaces;
-
-    public bool IsAssemblyAlive => WeakRefAssembly != null && WeakRefAssembly.IsAlive;
-    public bool IsLoadContextAlive => WeakRefLoadContext != null && WeakRefLoadContext.IsAlive;
+    public bool IsLoadContextAlive
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        get => WeakRefLoadContext != null && WeakRefLoadContext.IsAlive;
+    }
 
     public bool Load()
     {
-        if (WeakRefLoadContext == null || !WeakRefLoadContext.IsAlive || WeakRefLoadContext.Target is not PluginLoadContext loadContext)
+        if (LoadContext == null || (WeakRefAssembly != null && WeakRefAssembly.IsAlive))
         {
             return false;
         }
-
-        Assembly assembly = loadContext.LoadFromAssemblyName(AssemblyName);
+        
+        Assembly assembly = LoadContext.LoadFromAssemblyName(AssemblyName);
         WeakRefAssembly = new WeakReference(assembly);
-
-        if (_moduleInterfaces == null)
-        {
-            return true;
-        }
         
         Type[] types = assembly.GetTypes();
             
@@ -54,27 +57,37 @@ public class Plugin
             }
 
             moduleInterface.StartupModule();
-            _moduleInterfaces.Add(moduleInterface);
+            ModuleInterfaces.Add(moduleInterface);
         }
 
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public void Unload()
     {
-        if (_moduleInterfaces != null)
-        {
-            foreach (IModuleInterface moduleInterface in _moduleInterfaces)
-            {
-                moduleInterface.ShutdownModule();
-            }
+        ShutdownModule();
 
-            _moduleInterfaces.Clear();
+        if (LoadContext == null)
+        {
+            return;
+        }
+        
+        PluginLoadContext.RemoveAssemblyFromCache(AssemblyName.Name);
+        
+        LoadContext.Unload();
+        LoadContext = null;
+        WeakRefAssembly = null;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void ShutdownModule()
+    {
+        foreach (IModuleInterface moduleInterface in ModuleInterfaces)
+        {
+            moduleInterface.ShutdownModule();
         }
 
-        if (WeakRefLoadContext != null && WeakRefLoadContext.IsAlive && WeakRefLoadContext.Target is PluginLoadContext loadContext)
-        {
-            loadContext.Unload();
-        }
+        ModuleInterfaces.Clear();
     }
 }

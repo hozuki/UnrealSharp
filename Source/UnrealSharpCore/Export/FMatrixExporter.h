@@ -1,22 +1,17 @@
 ﻿#pragma once
 
 #include "CoreMinimal.h"
-#include "FunctionsExporter.h"
+#include "CSBindsManager.h"
 #include "FMatrixExporter.generated.h"
 
-UCLASS(meta = (NotGeneratorValid))
-class UNREALSHARPCORE_API UFMatrixExporter : public UFunctionsExporter
+UCLASS()
+class UNREALSHARPCORE_API UFMatrixExporter : public UObject
 {
 	GENERATED_BODY()
 
 public:
 
-	// UFunctionsExporter interface implementation
-	virtual void ExportFunctions(FRegisterExportedFunction RegisterExportedFunction) override;
-	// End
-
-private:
-	
-	static void FromRotator(FMatrix& Matrix, const FRotator& Rotator);
+	UNREALSHARP_FUNCTION()
+	static void FromRotator(FMatrix* Matrix, const FRotator Rotator);
 	
 };

@@ -16,14 +16,16 @@ public class PackageProject : BuildToolAction
         string rootProjectPath = Path.Combine(archiveDirectoryPath, Program.BuildToolOptions.ProjectName);
         string binariesPath = Program.GetOutputPath(rootProjectPath);
         string bindingsPath = Path.Combine(Program.BuildToolOptions.PluginDirectory, "Managed", "UnrealSharp");
+        string bindingsOutputPath = Path.Combine(Program.BuildToolOptions.PluginDirectory, "Intermediate", "Build", "Managed");
         
         Collection<string> extraArguments =
         [
             "--self-contained",
             "--runtime",
             "win-x64",
-			"-p:DefineAdditionalConstants=PACKAGE",
-            $"-p:PublishDir=\"{binariesPath}\""
+			"-p:DisableWithEditor=true",
+            $"-p:PublishDir=\"{binariesPath}\"",
+            $"-p:OutputPath=\"{bindingsOutputPath}\"",
         ];
 
         BuildSolution buildBindings = new BuildSolution(bindingsPath, extraArguments, BuildConfig.Publish);

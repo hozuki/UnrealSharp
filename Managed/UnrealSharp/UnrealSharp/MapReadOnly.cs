@@ -1,14 +1,16 @@
 ﻿using UnrealSharp.Attributes;
+using UnrealSharp.Core.Marshallers;
 
 namespace UnrealSharp;
 
 [UClass]
-public class TMapReadOnly<TKey, TValue> : MapBase<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>
+public class TMapReadOnly<TKey, TValue> : MapBase<TKey, TValue>, IReadOnlyDictionary<TKey, TValue> where TKey : notnull
 {
     /// <inheritdoc />
     public TMapReadOnly(IntPtr mapProperty, IntPtr address,
-        MarshallingDelegates<TKey>.FromNative keyFromNative, MarshallingDelegates<TValue>.FromNative valueFromNative)
-        : base(mapProperty, address, keyFromNative, null, valueFromNative, null)
+        MarshallingDelegates<TKey>.FromNative keyFromNative, MarshallingDelegates<TKey>.ToNative keyToNative,
+        MarshallingDelegates<TValue>.FromNative valueFromNative, MarshallingDelegates<TValue>.ToNative valueToNative)
+        : base(mapProperty, address, keyFromNative, keyToNative, valueFromNative, valueToNative)
     {
     }
 

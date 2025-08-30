@@ -2,13 +2,6 @@
 #include "UnrealSharpCore/CSManager.h"
 #include "Kismet/KismetSystemLibrary.h"
 
-void UUWorldExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
-{
-	EXPORT_FUNCTION(SetTimer)
-	EXPORT_FUNCTION(InvalidateTimer)
-	EXPORT_FUNCTION(GetWorldSubsystem)
-}
-
 void UUWorldExporter::SetTimer(UObject* Object, FName FunctionName, float Rate, bool Loop, float InitialDelay, FTimerHandle* TimerHandle)
 {
 	FTimerDynamicDelegate Delegate;
@@ -34,5 +27,14 @@ void* UUWorldExporter::GetWorldSubsystem(UClass* SubsystemClass, UObject* WorldC
 	}
 	
 	UWorldSubsystem* WorldSubsystem = WorldContextObject->GetWorld()->GetSubsystemBase(SubsystemClass);
-	return UCSManager::Get().FindManagedObject(WorldSubsystem).GetPointer();
+	return UCSManager::Get().FindManagedObject(WorldSubsystem);
+}
+
+void* UUWorldExporter::GetNetMode(UObject* WorldContextObject)
+{
+	if (!IsValid(WorldContextObject))
+	{
+		return nullptr;
+	}
+	return (void*)WorldContextObject->GetWorld()->GetNetMode();
 }

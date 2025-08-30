@@ -1,4 +1,6 @@
 ﻿using System.Runtime.InteropServices;
+using UnrealSharp.Core;
+using UnrealSharp.Core.Marshallers;
 using UnrealSharp.Interop;
 using UnrealSharp.Interop.Properties;
 
@@ -37,7 +39,7 @@ internal unsafe struct FScriptSetHelper
     {           
         Set = new FScriptSet(set);
         _setProperty = setProperty;
-        _elementProp = setProperty.GetInnerField(0)!;
+        _elementProp = new NativeProperty(FSetPropertyExporter.CallGetElement(setProperty.Property));
     }
 
     /// <summary>

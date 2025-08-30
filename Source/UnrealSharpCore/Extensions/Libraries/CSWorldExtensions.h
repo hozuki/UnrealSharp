@@ -8,19 +8,19 @@ struct FCSSpawnActorParameters
 	GENERATED_BODY()
 	
 	UPROPERTY()
-	AActor* Owner;
+	TObjectPtr<AActor> Owner = nullptr;
 
 	UPROPERTY()
-	APawn* Instigator;
+	TObjectPtr<APawn> Instigator = nullptr;
 
 	UPROPERTY()
-	AActor* Template;
+	TObjectPtr<AActor> Template = nullptr;
 
 	UPROPERTY()
-	ESpawnActorCollisionHandlingMethod SpawnMethod;
+	ESpawnActorCollisionHandlingMethod SpawnMethod = ESpawnActorCollisionHandlingMethod::Undefined;
 };
 
-UCLASS(meta = (Internal))
+UCLASS(meta = (InternalType))
 class UCSWorldExtensions : public UBlueprintFunctionLibrary
 {
 	GENERATED_BODY()
@@ -39,8 +39,6 @@ public:
 
 	UFUNCTION(meta = (ScriptMethod))
 	static FURL WorldURL(const UObject* WorldContextObject);
-
-	
 private:
 	static AActor* SpawnActor_Internal(const UObject* WorldContextObject, const TSubclassOf<AActor>& Class, const FTransform& Transform, const FCSSpawnActorParameters& SpawnParameters, bool bDeferConstruction);
 };

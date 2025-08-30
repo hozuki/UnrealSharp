@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System.Collections;
+using System.Diagnostics;
 using System.Text;
 
 namespace UnrealSharpBuildTool;
@@ -9,58 +10,63 @@ public class BuildToolProcess : Process
     {
         if (fileName == null)
         {
-            fileName = Program.BuildToolOptions.DotNetPath ?? "dotnet";
+            if (string.IsNullOrEmpty(Program.BuildToolOptions.DotNetPath))
+            {
+                fileName = "dotnet";
+            }
+            else
+            {
+                fileName = Program.BuildToolOptions.DotNetPath;
+            }
         }
         
         StartInfo.FileName = fileName;
-        StartInfo.RedirectStandardOutput = true;
-        StartInfo.RedirectStandardError = true;
-        StartInfo.UseShellExecute = false;
         StartInfo.CreateNoWindow = true;
-    }
-
-    private void WriteOutProcess()
-    {
-        string command = StartInfo.FileName;
-        string arguments = string.Join(" ", StartInfo.ArgumentList);
-        Console.WriteLine($"Command: {command} {arguments}");
+        StartInfo.ErrorDialog = false;
+        StartInfo.UseShellExecute = false;
+        StartInfo.RedirectStandardError = true;
+        StartInfo.RedirectStandardInput = true;
+        StartInfo.RedirectStandardOutput = true;
+        EnableRaisingEvents = true;
     }
     
     public bool StartBuildToolProcess()
     {
-        try
+        StringBuilder output = new StringBuilder();
+        OutputDataReceived += (sender, e) =>
         {
-            if (!Start())
+            if (e.Data != null)
             {
-                throw new Exception("Failed to start process");
+                output.AppendLine(e.Data);
             }
-            WriteOutProcess();
-
-            https://learn.microsoft.com/de-de/dotnet/api/system.diagnostics.process.standardoutput?view=net-8.0
-            StringBuilder output = new();
-            this.OutputDataReceived += (sender, args) =>
-            {
-                if (args.Data != null)
-                {
-                    output.AppendLine(args.Data);
-                }
-            };
-            // To avoid deadlocks, use an asynchronous read operation on at least one of the streams.
-            BeginOutputReadLine();
-
-            string error = StandardError.ReadToEnd();
+        };
             
-            WaitForExit();
-
-            if (ExitCode != 0)
-            {
-                throw new Exception($"Error in executing build command {StartInfo.Arguments}: {Environment.NewLine + error + Environment.NewLine + output}");
-            }
-        }
-        catch (Exception ex)
+        ErrorDataReceived += (sender, e) =>
         {
-            Console.WriteLine($"An error occurred: {ex.Message}");
-            return false;
+            if (e.Data != null)
+            {
+                output.AppendLine(e.Data);
+            }
+        };
+            
+        if (!Start())
+        {
+            throw new Exception("Failed to start process");
+        }
+            
+        BeginErrorReadLine();
+        BeginOutputReadLine();
+        WaitForExit();
+
+        if (ExitCode != 0)
+        {
+            string errorMessage = output.ToString();
+            if (string.IsNullOrEmpty(errorMessage))
+            {
+                errorMessage = "BuildTool process exited with non-zero exit code, but no output was captured.";
+            }
+            
+            throw new Exception($"BuildTool process failed with exit code {ExitCode}:\n{errorMessage}");
         }
 
         return true;

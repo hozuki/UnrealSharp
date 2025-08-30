@@ -4,8 +4,8 @@
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "CSObjectExtensions.generated.h"
 
-UCLASS(meta = (Internal))
-class UNREALSHARPCORE_API UCSObjectExtensions : public UBlueprintFunctionLibrary
+UCLASS(meta = (InternalType))
+class UCSObjectExtensions : public UBlueprintFunctionLibrary
 {
 	GENERATED_BODY()
 public:
@@ -17,4 +17,7 @@ public:
 
 	UFUNCTION(meta=(ScriptMethod))
 	static bool IsTemplate(const UObject* Object);
+
+	UFUNCTION(meta = (ScriptMethod))
+	static UClass* K2_GetClass(const UObject* Object);
 };

@@ -1,14 +1,6 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+﻿#include "FMatrixExporter.h"
 
-
-#include "FMatrixExporter.h"
-
-void UFMatrixExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
+void UFMatrixExporter::FromRotator(FMatrix* Matrix, const FRotator Rotator)
 {
-	EXPORT_FUNCTION(FromRotator)
-}
-
-void UFMatrixExporter::FromRotator(FMatrix& Matrix, const FRotator& Rotator)
-{
-	Matrix = Rotator.Quaternion().ToMatrix();
+	*Matrix = Rotator.Quaternion().ToMatrix();
 }

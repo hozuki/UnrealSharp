@@ -11,57 +11,83 @@
 #include "CSManagedCallbacksCache.h"
 #include "CSManager.generated.h"
 
+class UCSTypeBuilderManager;
+class UCSInterface;
+class UCSEnum;
+class UCSScriptStruct;
+class FUnrealSharpCoreModule;
+class UFunctionsExporter;
 struct FCSNamespace;
 struct FCSTypeReferenceMetaData;
 
 struct FCSManagedPluginCallbacks
 {
-	using LoadPluginCallback = GCHandleIntPtr(__stdcall*)(const TCHAR*, bool);
+	using LoadPluginCallback = FGCHandleIntPtr(__stdcall*)(const TCHAR*, bool);
 	using UnloadPluginCallback = bool(__stdcall*)(const TCHAR*);
-	
+
 	LoadPluginCallback LoadPlugin = nullptr;
 	UnloadPluginCallback UnloadPlugin = nullptr;
 };
 
-using FInitializeRuntimeHost = bool (*)(const TCHAR*, const TCHAR*, FCSManagedPluginCallbacks*, FCSManagedCallbacks::FManagedCallbacks*, const void*);
+using FInitializeRuntimeHost = bool (*)(const TCHAR*, const TCHAR*, FCSManagedPluginCallbacks*, const void*, FCSManagedCallbacks::FManagedCallbacks*);
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnManagedAssemblyLoaded, const FName&);
 DECLARE_MULTICAST_DELEGATE(FOnAssembliesReloaded);
 
-DECLARE_MULTICAST_DELEGATE_OneParam(FCSClassEvent, UClass*);
-DECLARE_MULTICAST_DELEGATE_OneParam(FCSStructEvent, UScriptStruct*);
-DECLARE_MULTICAST_DELEGATE_OneParam(FCSInterfaceEvent, UClass*);
-DECLARE_MULTICAST_DELEGATE_OneParam(FCSEnumEvent, UEnum*);
+DECLARE_MULTICAST_DELEGATE_OneParam(FCSClassEvent, UCSClass*);
+DECLARE_MULTICAST_DELEGATE_OneParam(FCSStructEvent, UCSScriptStruct*);
+DECLARE_MULTICAST_DELEGATE_OneParam(FCSInterfaceEvent, UCSInterface*);
+DECLARE_MULTICAST_DELEGATE_OneParam(FCSEnumEvent, UCSEnum*);
 
 UCLASS()
-class UNREALSHARPCORE_API UCSManager : public UObject
+class UNREALSHARPCORE_API UCSManager : public UObject, public FUObjectArray::FUObjectDeleteListener
 {
 	GENERATED_BODY()
 public:
-	
-	static UCSManager& GetOrCreate();
-	static UCSManager& Get();
-	static void Shutdown();
+
+	static UCSManager& GetOrCreate()
+	{
+		if (!Instance)
+		{
+			Instance = NewObject<UCSManager>(GetTransientPackage(), TEXT("CSManager"), RF_Public | RF_MarkAsRootSet);
+		}
+
+		return *Instance;
+	}
+
+	static UCSManager& Get() { return *Instance; }
 
 	// The outermost package for all managed packages. If namespace support is off, this is the only package that will be used.
-	UPackage* GetGlobalUnrealSharpPackage() const { return GlobalUnrealSharpPackage; }
-	UPackage* FindManagedPackage(FCSNamespace Namespace);
-	
-	TSharedPtr<FCSAssembly> LoadAssemblyByPath(const FString& AssemblyPath, bool bIsCollectible = true);
+	UPackage* GetGlobalManagedPackage() const { return GlobalManagedPackage; }
+	UPackage* FindOrAddManagedPackage(FCSNamespace Namespace);
+
+	UCSAssembly* LoadAssemblyByPath(const FString& AssemblyPath, bool bIsCollectible = true);
 
 	// Load an assembly by name that exists in the ProjectRoot/Binaries/Managed folder
-	TSharedPtr<FCSAssembly> LoadUserAssemblyByName(const FName AssemblyName, bool bIsCollectible = true);
+	UCSAssembly* LoadUserAssemblyByName(const FName AssemblyName, bool bIsCollectible = true);
 
 	// Load an assembly by name that exists in the UnrealSharp/Binaries/Managed folder
-	TSharedPtr<FCSAssembly> LoadPluginAssemblyByName(const FName AssemblyName, bool bIsCollectible = true);
+	UCSAssembly* LoadPluginAssemblyByName(const FName AssemblyName, bool bIsCollectible = true);
+
+	UCSAssembly* FindOwningAssembly(UClass* Class);
+
+	UCSAssembly* FindAssembly(FName AssemblyName) const
+	{
+		return LoadedAssemblies.FindRef(AssemblyName);
+	}
+
+	UCSAssembly* FindOrLoadAssembly(FName AssemblyName)
+	{
+		if (UCSAssembly* Assembly = FindAssembly(AssemblyName))
+		{
+			return Assembly;
+		}
+
+		return LoadUserAssemblyByName(AssemblyName);
+	}
 	
-	TSharedPtr<FCSAssembly> FindOwningAssembly(UClass* Class) const;
-	TSharedPtr<FCSAssembly> FindOwningAssembly(const UObject* Object) const;
-	
-	TSharedPtr<FCSAssembly> FindAssembly(FName AssemblyName) const;
-	TSharedPtr<FCSAssembly> FindOrLoadAssembly(FName AssemblyName);
-	
-	FGCHandle FindManagedObject(UObject* Object) const;
+	FGCHandle FindManagedObject(const UObject* Object);
+	FGCHandle FindOrCreateManagedInterfaceWrapper(UObject* Object, UClass* InterfaceClass);
 
 	void SetCurrentWorldContext(UObject* WorldContext) { CurrentWorldContext = WorldContext; }
 	UObject* GetCurrentWorldContext() const { return CurrentWorldContext.Get(); }
@@ -77,47 +103,81 @@ public:
 	FCSInterfaceEvent& OnNewInterfaceEvent() { return OnNewInterface; }
 	FCSEnumEvent& OnNewEnumEvent() { return OnNewEnum; }
 
-	FCSInterfaceEvent& OnInterfaceReloadedEvent() { return OnInterfaceReloaded; }
-	FCSClassEvent& OnClassReloadedEvent() { return OnClassReloaded; }
-	FCSStructEvent& OnStructReloadedEvent() { return OnStructReloaded; }
-	FCSEnumEvent& OnEnumReloadedEvent() { return OnEnumReloaded; }
-		
 	FSimpleMulticastDelegate& OnProcessedPendingClassesEvent() { return OnProcessedPendingClasses; }
 #endif
-	
-	void ForEachManagedPackage(const TFunction<void(UPackage*)>& Callback) const;
+
+	void ForEachManagedPackage(const TFunction<void(UPackage*)>& Callback) const
+	{
+		for (UPackage* Package : AllPackages)
+		{
+			Callback(Package);
+		}
+	}
 	void ForEachManagedField(const TFunction<void(UObject*)>& Callback) const;
-	bool IsManagedPackage(const UPackage* Package) const;
-	bool IsManagedField(const UObject* Field) const;
+
+	bool IsManagedPackage(const UPackage* Package) const { 	return AllPackages.Contains(Package); }
+	UPackage* GetPackage(const FCSNamespace Namespace);
+
+	bool IsManagedType(const UObject* Field) const { return IsManagedPackage(Field->GetOutermost()); }
+
+	bool IsLoadingAnyAssembly() const;
+
+	void AddDynamicSubsystemClass(TSubclassOf<UDynamicSubsystem> SubsystemClass);
+
+	UCSTypeBuilderManager* GetTypeBuilderManager() const { return TypeBuilderManager; }
 
 private:
 
+	friend UCSAssembly;
+	friend FUnrealSharpCoreModule;
+
 	void Initialize();
+	static void Shutdown() { Instance = nullptr; }
 
-#if !WITH_SHIPPED_DOTNET
-	load_assembly_and_get_function_pointer_fn InitializeHostfxr() const;
-	load_assembly_and_get_function_pointer_fn InitializeHostfxrSelfContained() const;
-#endif
+	load_assembly_and_get_function_pointer_fn InitializeNativeHost() const;
 
-#if !WITH_SHIPPED_DOTNET
 	bool LoadRuntimeHost();
-#endif
-	bool InitializeRuntime();
+	bool InitializeDotNetRuntime();
+	bool LoadAllUserAssemblies();
 
-	bool LoadUserAssemblies();
+	// UObjectArray listener interface
+	virtual void NotifyUObjectDeleted(const UObjectBase* Object, int32 Index) override;
+	virtual void OnUObjectArrayShutdown() override { GUObjectArray.RemoveUObjectDeleteListener(this); }
+	void OnEnginePreExit() { GUObjectArray.RemoveUObjectDeleteListener(this); }
+	// End of interface
+
+	void OnModulesChanged(FName InModuleName, EModuleChangeReason InModuleChangeReason);
+	void TryInitializeDynamicSubsystems();
 
 	static UCSManager* Instance;
 
 	UPROPERTY()
-	TObjectPtr<UPackage> GlobalUnrealSharpPackage;
+	TArray<TObjectPtr<UPackage>> AllPackages;
 
 	UPROPERTY()
-	TSet<TObjectPtr<UPackage>> AllPackages;
- 
-	UPROPERTY()
-	TWeakObjectPtr<UObject> CurrentWorldContext;
+	TObjectPtr<UPackage> GlobalManagedPackage;
+
+	UPROPERTY(Transient)
+	TArray<TSubclassOf<UDynamicSubsystem>> PendingDynamicSubsystemClasses;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UCSTypeBuilderManager> TypeBuilderManager;
+
+	// Handles to all active UObjects that has a C# counterpart. The key is the unique ID of the UObject.
+	TMap<uint32, TSharedPtr<FGCHandle>> ManagedObjectHandles;
+
+	// Handles all active UObjects that have interface wrappers in C#. The primary key is the unique ID of the UObject.
+	// The second key is the unique ID of the interface class.
+	TMap<uint32, TMap<uint32, TSharedPtr<FGCHandle>>> ManagedInterfaceWrappers;
 	
-	TMap<FName, TSharedPtr<FCSAssembly>> LoadedAssemblies;
+	// Map to cache assemblies that native classes are associated with, for quick lookup.
+	UPROPERTY()
+	TMap<uint32, TObjectPtr<UCSAssembly>> NativeClassToAssemblyMap;
+
+	UPROPERTY()
+	TMap<FName, TObjectPtr<UCSAssembly>> LoadedAssemblies;
+
+	TWeakObjectPtr<UObject> CurrentWorldContext;
 
 	FOnManagedAssemblyLoaded OnManagedAssemblyLoaded;
 	FOnAssembliesReloaded OnAssembliesLoaded;
@@ -128,16 +188,11 @@ private:
 	FCSInterfaceEvent OnNewInterface;
 	FCSEnumEvent OnNewEnum;
 
-	FCSClassEvent OnClassReloaded;
-	FCSStructEvent OnStructReloaded;
-	FCSInterfaceEvent OnInterfaceReloaded;
-	FCSEnumEvent OnEnumReloaded;
-
 	FSimpleMulticastDelegate OnProcessedPendingClasses;
 #endif
-	
+
 	FCSManagedPluginCallbacks ManagedPluginsCallbacks;
-	
+
 	//.NET Core Host API
 #if WITH_SHIPPED_DOTNET
 	class FCoreClrBinding
@@ -199,8 +254,6 @@ private:
 
 #if !WITH_SHIPPED_DOTNET
 	void* RuntimeHost = nullptr;
-#endif
-	void* UnrealSharpLibraryDLL = nullptr;
-	void* UserScriptsDLL = nullptr;
-	//End
+#enddif
+//End
 };

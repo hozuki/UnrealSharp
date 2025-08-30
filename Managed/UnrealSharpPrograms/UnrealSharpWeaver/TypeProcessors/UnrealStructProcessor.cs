@@ -1,6 +1,7 @@
-﻿using Mono.Cecil;
+using Mono.Cecil;
 using Mono.Cecil.Cil;
 using UnrealSharpWeaver.MetaData;
+using UnrealSharpWeaver.Utilities;
 using AssemblyDefinition = Mono.Cecil.AssemblyDefinition;
 using FieldDefinition = Mono.Cecil.FieldDefinition;
 using MethodDefinition = Mono.Cecil.MethodDefinition;
@@ -19,7 +20,31 @@ public static class UnrealStructProcessor
         var structHandlingOrder = new List<TypeDefinition>();
         var structMetadata = new Dictionary<TypeDefinition, StructMetaData>();
 
-        foreach (var unrealStruct in structs.Where(unrealStruct => !pushedStructs.Contains(unrealStruct)))
+        var sortedStructs = structs.ToList();
+        sortedStructs.Sort((a, b) =>
+        {
+            var aMetadata = new StructMetaData(a);
+            var bMetadata = new StructMetaData(b);
+
+            foreach (var Field in aMetadata.Fields)
+            {
+                if (Field.PropertyDataType.CSharpType.FullName.Contains(bMetadata.TypeRef.FullName))
+                {
+                    return 1;
+                }
+            }
+
+            foreach (var Field in bMetadata.Fields)
+            {
+                if (Field.PropertyDataType.CSharpType.FullName.Contains(aMetadata.TypeRef.Name))
+                {
+                    return -1;
+                }
+            }
+            return 0;
+        });
+
+        foreach (var unrealStruct in sortedStructs.Where(unrealStruct => !pushedStructs.Contains(unrealStruct)))
         {
             structStack.Push(unrealStruct);
             pushedStructs.Add(unrealStruct);
@@ -46,10 +71,9 @@ public static class UnrealStructProcessor
                 }
             }
         }
+        assemblyMetadata.StructMetaData = structMetadata.Values.ToList();
         
-        assemblyMetadata.StructMetaData = structMetadata.Values.ToArray();
-        
-        foreach (var currentStruct in structHandlingOrder) 
+        foreach (var currentStruct in structHandlingOrder)
         {
             ProcessStruct(currentStruct, structMetadata[currentStruct]);
         }
@@ -57,7 +81,7 @@ public static class UnrealStructProcessor
     
     private static void ProcessStruct(TypeDefinition structTypeDefinition, StructMetaData metadata)
     {
-        MethodReference? foundConstructor = WeaverHelper.FindMethod(structTypeDefinition, ".ctor", false, WeaverHelper.IntPtrType);
+        MethodReference? foundConstructor = structTypeDefinition.FindMethod(".ctor", false, WeaverImporter.Instance.IntPtrType);
         
         if (foundConstructor != null)
         {
@@ -68,8 +92,8 @@ public static class UnrealStructProcessor
         var propertyPointersToInitialize = new List<Tuple<FieldDefinition, PropertyMetaData>>();
         PropertyProcessor.ProcessClassMembers(ref propertyOffsetsToInitialize, ref propertyPointersToInitialize, structTypeDefinition, metadata.Fields);
 
-        MethodDefinition structConstructor = ConstructorBuilder.CreateConstructor(structTypeDefinition, MethodAttributes.Public, WeaverHelper.IntPtrType);
-        var toNativeMethod = FunctionProcessor.CreateMethod(structTypeDefinition, "ToNative", MethodAttributes.Public, null, [WeaverHelper.IntPtrType]);
+        MethodDefinition structConstructor = ConstructorBuilder.CreateConstructor(structTypeDefinition, MethodAttributes.Public, WeaverImporter.Instance.IntPtrType);
+        var toNativeMethod = FunctionProcessor.CreateMethod(structTypeDefinition, "ToNative", MethodAttributes.Public, null, [WeaverImporter.Instance.IntPtrType]);
         
         ILProcessor constructorBody = structConstructor.Body.GetILProcessor();
         ILProcessor toNativeBody = toNativeMethod.Body.GetILProcessor();
@@ -77,6 +101,16 @@ public static class UnrealStructProcessor
         
         foreach (PropertyMetaData prop in metadata.Fields)
         {
+            if (prop.MemberRef == null)
+            {
+                throw new InvalidDataException($"Property '{prop.Name}' does not have a member reference");
+            }
+            
+            if (prop.PropertyOffsetField == null)
+            {
+                throw new InvalidDataException($"Property '{prop.Name}' does not have an offset field");
+            }
+            
             FieldDefinition fieldDefinition = (FieldDefinition) prop.MemberRef.Resolve();
             prop.PropertyDataType.WriteLoad(constructorBody, structTypeDefinition, loadBufferInstruction, prop.PropertyOffsetField, fieldDefinition);
             prop.PropertyDataType.WriteStore(toNativeBody, structTypeDefinition, loadBufferInstruction, prop.PropertyOffsetField, fieldDefinition);
@@ -86,9 +120,9 @@ public static class UnrealStructProcessor
         toNativeMethod.FinalizeMethod();
         
         // Field to cache the native size of the struct.
-        FieldDefinition nativeStructSizeField = WeaverHelper.AddFieldToType(structTypeDefinition, "NativeDataSize", WeaverHelper.Int32TypeRef, FieldAttributes.Public | FieldAttributes.Static);
-        Instruction callGetNativeStructFromNameMethod = Instruction.Create(OpCodes.Call, WeaverHelper.GetNativeStructFromNameMethod);
-        Instruction callGetNativeStructSizeMethod = Instruction.Create(OpCodes.Call, WeaverHelper.GetNativeStructSizeMethod);
+        FieldDefinition nativeStructSizeField = structTypeDefinition.AddField("NativeDataSize", WeaverImporter.Instance.Int32TypeRef, FieldAttributes.Public | FieldAttributes.Static);
+        Instruction callGetNativeStructFromNameMethod = Instruction.Create(OpCodes.Call, WeaverImporter.Instance.GetNativeStructFromNameMethod);
+        Instruction callGetNativeStructSizeMethod = Instruction.Create(OpCodes.Call, WeaverImporter.Instance.GetNativeStructSizeMethod);
         Instruction setNativeStructSizeField = Instruction.Create(OpCodes.Stsfld, nativeStructSizeField);
         ConstructorBuilder.CreateTypeInitializer(structTypeDefinition, setNativeStructSizeField, [callGetNativeStructFromNameMethod, callGetNativeStructSizeMethod]);
         
@@ -99,14 +133,13 @@ public static class UnrealStructProcessor
     private static void CreateStructStaticConstructor(StructMetaData metadata, TypeDefinition structTypeDefinition)
     {
         MethodDefinition staticConstructor = ConstructorBuilder.MakeStaticConstructor(structTypeDefinition);
-        ILProcessor staticConstructorBody = staticConstructor.Body.GetILProcessor();
         
         // Create a field to cache the native struct class.
         // nint a = UCoreUObjectExporter.CallGetNativeStructFromName("MyStruct");
-        VariableDefinition nativeStructClass = WeaverHelper.AddVariableToMethod(staticConstructor, WeaverHelper.IntPtrType);
-        staticConstructorBody.Emit(OpCodes.Ldstr, metadata.Name);
-        staticConstructorBody.Emit(OpCodes.Call, WeaverHelper.GetNativeStructFromNameMethod);
-        staticConstructorBody.Emit(OpCodes.Stloc, nativeStructClass);
+        VariableDefinition nativeStructClass = staticConstructor.AddLocalVariable(WeaverImporter.Instance.IntPtrType);
+        Instruction callGetNativeStructFromNameMethod = Instruction.Create(OpCodes.Call, WeaverImporter.Instance.GetNativeStructFromNameMethod);
+        Instruction setNativeStruct = Instruction.Create(OpCodes.Stloc, nativeStructClass);
+        ConstructorBuilder.CreateTypeInitializer(structTypeDefinition, setNativeStruct, [callGetNativeStructFromNameMethod]);
         
         ConstructorBuilder.InitializeFields(staticConstructor, [.. metadata.Fields], Instruction.Create(OpCodes.Ldloc, nativeStructClass));
         staticConstructor.FinalizeMethod();
@@ -115,8 +148,7 @@ public static class UnrealStructProcessor
     private static void CreateStructMarshaller(TypeDefinition structTypeDefinition, FieldDefinition nativeStructSizeField, MethodDefinition toNativeMethod, MethodDefinition structConstructor)
     {
         // Create a marshaller class for the struct.
-        TypeDefinition structMarshallerClass = WeaverHelper.CreateNewClass(WeaverHelper.UserAssembly, 
-            structTypeDefinition.Namespace, WeaverHelper.GetMarshallerClassName(structTypeDefinition), 
+        TypeDefinition structMarshallerClass = WeaverImporter.Instance.CurrentWeavingAssembly.CreateNewClass(structTypeDefinition.Namespace, structTypeDefinition.GetMarshallerClassName(), 
             TypeAttributes.Class | TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
             
         AddToNativeMarshallingMethod(structMarshallerClass, structTypeDefinition, nativeStructSizeField, toNativeMethod);
@@ -125,10 +157,10 @@ public static class UnrealStructProcessor
     
     private static void AddToNativeMarshallingMethod(TypeDefinition marshaller, TypeDefinition structTypeDefinition, FieldDefinition nativeDataSizeField, MethodDefinition toNativeMethod)
     {
-        MethodDefinition toNativeMarshallerMethod = WeaverHelper.AddMethodToType(marshaller, "ToNative", 
-            WeaverHelper.VoidTypeRef,
+        MethodDefinition toNativeMarshallerMethod = marshaller.AddMethod("ToNative", 
+            WeaverImporter.Instance.VoidTypeRef,
             MethodAttributes.Public | MethodAttributes.Static,
-            [WeaverHelper.IntPtrType, WeaverHelper.Int32TypeRef, structTypeDefinition]);
+            [WeaverImporter.Instance.IntPtrType, WeaverImporter.Instance.Int32TypeRef, structTypeDefinition]);
         
         ILProcessor toNativeMarshallerBody = toNativeMarshallerMethod.Body.GetILProcessor();
         toNativeMarshallerBody.Emit(OpCodes.Ldarga, toNativeMarshallerMethod.Parameters[2]);
@@ -139,7 +171,7 @@ public static class UnrealStructProcessor
         toNativeMarshallerBody.Emit(OpCodes.Ldsfld, nativeDataSizeField);
         toNativeMarshallerBody.Emit(OpCodes.Mul);
 
-        toNativeMarshallerBody.Emit(OpCodes.Call, WeaverHelper.IntPtrAdd);
+        toNativeMarshallerBody.Emit(OpCodes.Call, WeaverImporter.Instance.IntPtrAdd);
 
         toNativeMarshallerBody.Emit(OpCodes.Call, toNativeMethod);
         
@@ -150,17 +182,17 @@ public static class UnrealStructProcessor
     //public static <StructureType> FromNative(IntPtr nativeBuffer, int arrayIndex, UnrealObject owner)
     private static void AddFromNativeMarshallingMethod(TypeDefinition marshaller, TypeDefinition structTypeDefinition, MethodDefinition ctor, FieldDefinition nativeDataSizeField)
     {
-        MethodDefinition fromNativeMarshallerMethod = WeaverHelper.AddMethodToType(marshaller, "FromNative", 
+        MethodDefinition fromNativeMarshallerMethod = marshaller.AddMethod("FromNative", 
             structTypeDefinition,
             MethodAttributes.Public | MethodAttributes.Static, 
-            [WeaverHelper.IntPtrType, WeaverHelper.Int32TypeRef]);
+            [WeaverImporter.Instance.IntPtrType, WeaverImporter.Instance.Int32TypeRef]);
 
         ILProcessor fromNativeMarshallerBody = fromNativeMarshallerMethod.Body.GetILProcessor();
         fromNativeMarshallerBody.Emit(OpCodes.Ldarg_0);
         fromNativeMarshallerBody.Emit(OpCodes.Ldarg_1);
         fromNativeMarshallerBody.Emit(OpCodes.Ldsfld, nativeDataSizeField);
         fromNativeMarshallerBody.Emit(OpCodes.Mul);
-        fromNativeMarshallerBody.Emit(OpCodes.Call, WeaverHelper.IntPtrAdd);
+        fromNativeMarshallerBody.Emit(OpCodes.Call, WeaverImporter.Instance.IntPtrAdd);
         fromNativeMarshallerBody.Emit(OpCodes.Newobj, ctor);
         
         fromNativeMarshallerMethod.FinalizeMethod();
@@ -180,7 +212,7 @@ public static class UnrealStructProcessor
                 continue;
             }
 
-            if (!fieldType.IsValueType || !WeaverHelper.IsUStruct(fieldType) || pushedStructs.Contains(fieldType))
+            if (!fieldType.IsValueType || !fieldType.IsUStruct() || pushedStructs.Contains(fieldType))
             {
                 continue;
             }

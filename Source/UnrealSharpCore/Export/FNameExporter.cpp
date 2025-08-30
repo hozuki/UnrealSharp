@@ -1,20 +1,13 @@
 ﻿#include "FNameExporter.h"
 
-void UFNameExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
+void UFNameExporter::NameToString(FName Name, FString* OutString)
 {
-	EXPORT_FUNCTION(NameToString)
-	EXPORT_FUNCTION(StringToName)
-	EXPORT_FUNCTION(IsValid)
+	Name.ToString(*OutString);
 }
 
-void UFNameExporter::NameToString(FName Name, FString& OutString)
+void UFNameExporter::StringToName(FName* Name, const UTF16CHAR* String)
 {
-	Name.ToString(OutString);
-}
-
-void UFNameExporter::StringToName(FName& Name, const UTF16CHAR* String)
-{
-	Name = FName(String);
+	*Name = FName(String);
 }
 
 bool UFNameExporter::IsValid(FName Name)

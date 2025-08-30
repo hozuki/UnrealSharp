@@ -1,6 +1,7 @@
 ﻿using Mono.Cecil;
 using Mono.Cecil.Cil;
 using UnrealSharpWeaver.MetaData;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.TypeProcessors;
 
@@ -8,7 +9,7 @@ public static class UnrealClassProcessor
 { 
     public static void ProcessClasses(IList<TypeDefinition> classes, ApiMetaData assemblyMetadata)
     {
-        assemblyMetadata.ClassMetaData = new List<ClassMetaData>(classes.Count);
+        assemblyMetadata.ClassMetaData.Capacity = classes.Count;
 
         var rewrittenClasses = new HashSet<TypeDefinition>();
         foreach (var classDef in classes)
@@ -26,7 +27,7 @@ public static class UnrealClassProcessor
     {
         TypeDefinition baseType = type.BaseType.Resolve();
         
-        if (!WeaverHelper.IsValidBaseForUObject(baseType))
+        if (!baseType.IsUObject())
         {
             throw new Exception($"{type.FullName} is marked with UClass but doesn't inherit from CoreUObject.Object.");
         }
@@ -51,7 +52,7 @@ public static class UnrealClassProcessor
     private static void ProcessClass(TypeDefinition classTypeDefinition, ClassMetaData metadata)
     {
         // Rewrite all the properties of the class to make getters/setters that call Native code.
-        if (metadata.HasProperties)
+        if (metadata.Properties != null)
         {
             var offsetsToInitialize = new List<Tuple<FieldDefinition, PropertyMetaData>>();
             var pointersToInitialize = new List<Tuple<FieldDefinition, PropertyMetaData>>();
@@ -60,10 +61,10 @@ public static class UnrealClassProcessor
         
         // Add a field to cache the native UClass pointer.
         // Example: private static readonly nint NativeClassPtr = UCoreUObjectExporter.CallGetNativeClassFromName("MyActorClass");
-        FieldDefinition nativeClassField = WeaverHelper.AddFieldToType(classTypeDefinition, "NativeClass", WeaverHelper.IntPtrType);
+        FieldDefinition nativeClassField = classTypeDefinition.AddField("NativeClass", WeaverImporter.Instance.IntPtrType);
         
         ConstructorBuilder.CreateTypeInitializer(classTypeDefinition, Instruction.Create(OpCodes.Stsfld, nativeClassField), 
-            [Instruction.Create(OpCodes.Call, WeaverHelper.GetNativeClassFromNameMethod)]);
+            [Instruction.Create(OpCodes.Call, WeaverImporter.Instance.GetNativeClassFromNameMethod)]);
 
         foreach (var field in classTypeDefinition.Fields)
         {
@@ -77,17 +78,17 @@ public static class UnrealClassProcessor
         ILProcessor processor = staticConstructor.Body.GetILProcessor();
         Instruction loadNativeClassField = Instruction.Create(OpCodes.Ldsfld, nativeClassField);
         
-        if (metadata.HasProperties)
+        if (metadata.Properties != null)
         {
             ConstructorBuilder.InitializeFields(staticConstructor, metadata.Properties, loadNativeClassField);
         }
-
-        foreach (var function in metadata.Functions)
+        
+        foreach (FunctionMetaData function in metadata.Functions)
         {
             EmitFunctionGlueToStaticCtor(function, processor, loadNativeClassField, staticConstructor);
         }
 
-        foreach (var virtualFunction in metadata.VirtualFunctions)
+        foreach (FunctionMetaData virtualFunction in metadata.VirtualFunctions)
         {
             if (!FunctionMetaData.IsInterfaceFunction(virtualFunction.MethodDef))
             {
@@ -96,29 +97,36 @@ public static class UnrealClassProcessor
             
             EmitFunctionGlueToStaticCtor(virtualFunction, processor, loadNativeClassField, staticConstructor);
         }
-
+        
         staticConstructor.FinalizeMethod();
     }
 
-    static void EmitFunctionGlueToStaticCtor(FunctionMetaData function, ILProcessor processor, Instruction loadNativeClassField, MethodDefinition staticConstructor)
+    public static void EmitFunctionGlueToStaticCtor(FunctionMetaData function, ILProcessor processor, Instruction loadNativeClassField, MethodDefinition staticConstructor)
     {
-        if (!function.HasParameters)
+        try
         {
-            return;
+            if (!function.HasParameters)
+            {
+                return;
+            }
+            
+            VariableDefinition variableDefinition = staticConstructor.AddLocalVariable(WeaverImporter.Instance.IntPtrType);
+            Instruction loadNativePointer = Instruction.Create(OpCodes.Ldloc, variableDefinition);
+            Instruction storeNativePointer = Instruction.Create(OpCodes.Stloc, variableDefinition);
+            
+            function.EmitFunctionPointers(processor, loadNativeClassField, Instruction.Create(OpCodes.Stloc, variableDefinition));
+            function.EmitFunctionParamOffsets(processor, loadNativePointer);
+            function.EmitFunctionParamSize(processor, loadNativePointer);
+            function.EmitParamNativeProperty(processor, loadNativePointer);
+            
+            foreach (var param in function.Parameters)
+            {
+                param.PropertyDataType.WritePostInitialization(processor, param, loadNativePointer, storeNativePointer);
+            }
         }
-            
-        VariableDefinition variableDefinition = WeaverHelper.AddVariableToMethod(staticConstructor, WeaverHelper.IntPtrType);
-        Instruction loadNativePointer = Instruction.Create(OpCodes.Ldloc, variableDefinition);
-        Instruction storeNativePointer = Instruction.Create(OpCodes.Stloc, variableDefinition);
-            
-        function.EmitFunctionPointers(processor, loadNativeClassField, Instruction.Create(OpCodes.Stloc, variableDefinition));
-        function.EmitFunctionParamOffsets(processor, loadNativePointer);
-        function.EmitFunctionParamSize(processor, loadNativePointer);
-        function.EmitParamNativeProperty(processor, loadNativePointer);
-            
-        foreach (var param in function.Parameters)
+        catch (Exception e)
         {
-            param.PropertyDataType.WritePostInitialization(processor, param, loadNativePointer, storeNativePointer);
+            throw new Exception($"Failed to emit function glue for {function.Name}", e);
         }
     }
 }

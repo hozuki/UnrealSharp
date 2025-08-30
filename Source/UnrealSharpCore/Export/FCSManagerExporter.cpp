@@ -1,22 +1,19 @@
 ﻿#include "FCSManagerExporter.h"
 #include "UnrealSharpCore/CSManager.h"
 
-void UFCSManagerExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
-{
-	EXPORT_FUNCTION(FindManagedObject)
-	EXPORT_FUNCTION(GetCurrentWorldContext)
-	EXPORT_FUNCTION(GetCurrentWorldPtr)
-}
-
 void* UFCSManagerExporter::FindManagedObject(UObject* Object)
 {
-	return UCSManager::Get().FindManagedObject(Object).GetPointer();
+	return UCSManager::Get().FindManagedObject(Object);
+}
+
+void* UFCSManagerExporter::FindOrCreateManagedInterfaceWrapper(UObject* Object, UClass* NativeClass)
+{
+	return UCSManager::Get().FindOrCreateManagedInterfaceWrapper(Object, NativeClass);
 }
 
 void* UFCSManagerExporter::GetCurrentWorldContext()
 {
-	UObject* WorldContext = UCSManager::Get().GetCurrentWorldContext();
-	return WorldContext;
+	return UCSManager::Get().GetCurrentWorldContext();
 }
 
 void* UFCSManagerExporter::GetCurrentWorldPtr()

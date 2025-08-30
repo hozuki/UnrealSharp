@@ -1,21 +1,37 @@
 ﻿#pragma once
 
+#include <array>
+
 #include "CoreMinimal.h"
-#include "FunctionsExporter.h"
+#include "CSBindsManager.h"
 #include "UScriptStructExporter.generated.h"
 
-UCLASS(meta = (NotGeneratorValid))
-class UNREALSHARPCORE_API UUScriptStructExporter : public UFunctionsExporter
+union FNativeStructData
+{
+    std::array<std::byte, 64> SmallStorage;
+    void* LargeStorage;
+};
+
+UCLASS()
+class UNREALSHARPCORE_API UUScriptStructExporter : public UObject
 {
 	GENERATED_BODY()
-
 public:
-
-	// UFunctionsExporter interface implementation
-	virtual void ExportFunctions(FRegisterExportedFunction RegisterExportedFunction) override;
-	// End
-
-private:
-
+	UNREALSHARP_FUNCTION()
 	static int GetNativeStructSize(const UScriptStruct* ScriptStruct);
+
+	UNREALSHARP_FUNCTION()
+	static bool NativeCopy(const UScriptStruct* ScriptStruct, void* Src, void* Dest);
+	
+	UNREALSHARP_FUNCTION()
+	static bool NativeDestroy(const UScriptStruct* ScriptStruct, void* Struct);
+
+    UNREALSHARP_FUNCTION()
+    static void AllocateNativeStruct(FNativeStructData& Data, const UScriptStruct* ScriptStruct);
+
+    UNREALSHARP_FUNCTION()
+    static void DeallocateNativeStruct(FNativeStructData& Data, const UScriptStruct* ScriptStruct);
+
+    UNREALSHARP_FUNCTION()
+    static void* GetStructLocation(FNativeStructData& Data, const UScriptStruct* ScriptStruct);
 };

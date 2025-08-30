@@ -1,16 +1,17 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Runtime.InteropServices;
+using UnrealSharp.Core.Marshallers;
 using UnrealSharp.Interop;
 using UnrealSharp.Interop.Properties;
 
 namespace UnrealSharp;
 
-public unsafe class MapBase<TKey, TValue> : IEnumerable<KeyValuePair<TKey, TValue>>
+public unsafe class MapBase<TKey, TValue> : IEnumerable<KeyValuePair<TKey, TValue>> where TKey : notnull
 {
     private readonly MarshallingDelegates<TKey>.FromNative _keyFromNative;
-    private readonly MarshallingDelegates<TKey>.ToNative? _keyToNative;
+    private readonly MarshallingDelegates<TKey>.ToNative _keyToNative;
     private readonly MarshallingDelegates<TValue>.FromNative _valueFromNative;
-    private readonly MarshallingDelegates<TValue>.ToNative? _valueToNative;
+    private readonly MarshallingDelegates<TValue>.ToNative _valueToNative;
 
     private readonly NativeProperty _nativeProperty;
     private ScriptMapHelper _helper;
@@ -21,19 +22,18 @@ public unsafe class MapBase<TKey, TValue> : IEnumerable<KeyValuePair<TKey, TValu
     public int Count => _helper.Num();
 
     public MapBase(IntPtr mapProperty, IntPtr address,
-        MarshallingDelegates<TKey>.FromNative keyFromNative, MarshallingDelegates<TKey>.ToNative? keyToNative,
-        MarshallingDelegates<TValue>.FromNative valueFromNative, MarshallingDelegates<TValue>.ToNative? valueToNative)
+        MarshallingDelegates<TKey>.FromNative keyFromNative, MarshallingDelegates<TKey>.ToNative keyToNative,
+        MarshallingDelegates<TValue>.FromNative valueFromNative, MarshallingDelegates<TValue>.ToNative valueToNative)
     {
-        _helper = new ScriptMapHelper(mapProperty, address);
         _nativeProperty = new NativeProperty(mapProperty);
+        _keyProperty = new NativeProperty(FMapPropertyExporter.CallGetKey(mapProperty));
+        _valueProperty = new NativeProperty(FMapPropertyExporter.CallGetValue(mapProperty));
+        
+        _helper = new ScriptMapHelper(_nativeProperty, _keyProperty, _valueProperty, address);
         _keyFromNative = keyFromNative;
         _keyToNative = keyToNative;
         _valueFromNative = valueFromNative;
         _valueToNative = valueToNative;
-        
-        List<NativeProperty> innerFields = _nativeProperty.InnerFields;
-        _keyProperty = innerFields[0];
-        _valueProperty = innerFields[1];
     }
     
     internal int GetMaxIndex()
@@ -376,7 +376,7 @@ public unsafe class MapBase<TKey, TValue> : IEnumerable<KeyValuePair<TKey, TValu
 
             public TValue Current => map.GetAt(index).Value;
 
-            object IEnumerator.Current => Current;
+            object? IEnumerator.Current => Current;
 
             public void Dispose()
             {
@@ -398,10 +398,9 @@ public unsafe class MapBase<TKey, TValue> : IEnumerable<KeyValuePair<TKey, TValu
 }
 
 // Used for members only
-public class MapMarshaller<TKey, TValue>
+public class MapMarshaller<TKey, TValue> where TKey : notnull
 {
     private readonly IntPtr _nativeProperty;
-    private TMap<TKey, TValue>? _mapWrapper;
     private readonly MarshallingDelegates<TKey>.FromNative _keyFromNative;
     private readonly MarshallingDelegates<TKey>.ToNative _keyToNative;
     private readonly MarshallingDelegates<TValue>.FromNative _valueFromNative;
@@ -417,43 +416,47 @@ public class MapMarshaller<TKey, TValue>
         _valueFromNative = valueFromNative;
         _valueToNative = valueToNative;
     }
+    
+    public TMap<TKey, TValue> MakeWrapper(IntPtr nativeBuffer)
+    {
+        return new TMap<TKey, TValue>(_nativeProperty, nativeBuffer, _keyFromNative, _keyToNative, _valueFromNative, _valueToNative);
+    }
 
     public void ToNative(IntPtr nativeBuffer, int arrayIndex, IDictionary<TKey, TValue> value)
     {
-        _mapWrapper.Clear();
+        TMap<TKey, TValue> wrapper = MakeWrapper(nativeBuffer);
         
         foreach (KeyValuePair<TKey, TValue> pair in value)
         {
-            _mapWrapper!.Add(pair.Key, pair.Value);
+            wrapper.Add(pair.Key, pair.Value);
         }
     }
     
     public TMap<TKey, TValue> FromNative(IntPtr nativeBuffer, int arrayIndex)
     {
-        if (_mapWrapper == null)
-        {
-            _mapWrapper = new TMap<TKey, TValue>(_nativeProperty, nativeBuffer, 
-                _keyFromNative, _keyToNative, _valueFromNative, _valueToNative);
-        }
-        return _mapWrapper;
+        return MakeWrapper(nativeBuffer);
     }
 }
 
 // Used for members only where they are exposed as readonly
-public class MapReadOnlyMarshaller<TKey, TValue>
+public class MapReadOnlyMarshaller<TKey, TValue> where TKey : notnull
 {
-    IntPtr nativeProperty;
-    TMapReadOnly<TKey, TValue>? readOnlyMapWrapper;
-    MarshallingDelegates<TKey>.FromNative keyFromNative;
-    MarshallingDelegates<TValue>.FromNative valueFromNative;
+    private readonly IntPtr _nativeProperty;
+    private TMapReadOnly<TKey, TValue>? _readOnlyMapWrapper;
+    private readonly MarshallingDelegates<TKey>.FromNative _keyFromNative;
+    private readonly MarshallingDelegates<TKey>.ToNative _keyToNative;
+    private readonly MarshallingDelegates<TValue>.FromNative _valueFromNative;
+    private readonly MarshallingDelegates<TValue>.ToNative _valueToNative;
 
     public MapReadOnlyMarshaller(IntPtr mapProperty,
         MarshallingDelegates<TKey>.ToNative keyToNative, MarshallingDelegates<TKey>.FromNative keyFromNative, 
         MarshallingDelegates<TValue>.ToNative valueToNative, MarshallingDelegates<TValue>.FromNative valueFromNative)
     {
-        nativeProperty = mapProperty;
-        this.keyFromNative = keyFromNative;
-        this.valueFromNative = valueFromNative;
+        _nativeProperty = mapProperty;
+        _keyFromNative = keyFromNative;
+        _keyToNative = keyToNative;
+        _valueFromNative = valueFromNative;
+        _valueToNative = valueToNative;
     }
 
     public TMapReadOnly<TKey, TValue> FromNative(IntPtr nativeBuffer, int arrayIndex)
@@ -463,23 +466,33 @@ public class MapReadOnlyMarshaller<TKey, TValue>
 
     public TMapReadOnly<TKey, TValue> FromNative(IntPtr nativeBuffer, int arrayIndex, IntPtr prop)
     {
-        if (readOnlyMapWrapper == null)
+        if (_readOnlyMapWrapper == null)
         {
-            readOnlyMapWrapper = new TMapReadOnly<TKey, TValue>(nativeProperty, nativeBuffer +
-                (arrayIndex * Marshal.SizeOf(typeof(FScriptMap))), keyFromNative, valueFromNative);
+            _readOnlyMapWrapper = new TMapReadOnly<TKey, TValue>(_nativeProperty, nativeBuffer +
+                (arrayIndex * Marshal.SizeOf(typeof(FScriptMap))), _keyFromNative, _keyToNative, _valueFromNative, _valueToNative);
         }
         
-        return readOnlyMapWrapper;
+        return _readOnlyMapWrapper;
     }
 
-    public void ToNative(IntPtr nativeBuffer, int arrayIndex, IntPtr prop, IReadOnlyDictionary<TKey, TValue> value)
+    public TMap<TKey, TValue> MakeWrapper(IntPtr nativeBuffer)
     {
-        throw new NotImplementedException("Read-only TMap cannot write to native memory.");
+        return new TMap<TKey, TValue>(_nativeProperty, nativeBuffer, _keyFromNative, _keyToNative, _valueFromNative, _valueToNative);
+    }
+
+    public void ToNative(IntPtr nativeBuffer, int arrayIndex, IReadOnlyDictionary<TKey, TValue> value)
+    {
+        TMap<TKey, TValue> wrapper = MakeWrapper(nativeBuffer);
+
+        foreach (KeyValuePair<TKey, TValue> pair in value)
+        {
+            wrapper.Add(pair.Key, pair.Value);
+        }
     }
 }
 
 // Used for function parameters / return results to copy to/from native memory
-public class MapCopyMarshaller<TKey, TValue>
+public class MapCopyMarshaller<TKey, TValue> where TKey : notnull
 {
     private ScriptMapHelper _helper;
     private readonly MarshallingDelegates<TKey>.FromNative _keyFromNative;
@@ -544,8 +557,7 @@ public class MapCopyMarshaller<TKey, TValue>
             return;
         }
 
-        Dictionary<TKey, TValue> dictionary = value as Dictionary<TKey, TValue>;
-        if (dictionary != null)
+        if (value is Dictionary<TKey, TValue> dictionary)
         {
             foreach (KeyValuePair<TKey, TValue> pair in dictionary)
             {
@@ -555,8 +567,7 @@ public class MapCopyMarshaller<TKey, TValue>
             return;
         }
 
-        MapBase<TKey, TValue> mapBase = value as MapBase<TKey, TValue>;
-        if (mapBase != null)
+        if (value is MapBase<TKey, TValue> mapBase)
         {
             foreach (KeyValuePair<TKey, TValue> pair in mapBase)
             {

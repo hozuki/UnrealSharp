@@ -2,38 +2,44 @@
 using Mono.Cecil.Cil;
 using Mono.Collections.Generic;
 using UnrealSharpWeaver.MetaData;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.NativeTypes;
 
 class NativeDataDefaultComponent : NativeDataSimpleType
 {
+    public bool IsRootComponent { get; set; }
+    public string AttachmentComponent { get; set; } = string.Empty;
+    public string AttachmentSocket { get; set; } = string.Empty;
+    public TypeReferenceMetadata InnerType { get; set; }
+    
     public NativeDataDefaultComponent(Collection<CustomAttribute> customAttributes, TypeReference typeRef, int arrayDim) 
         : base(typeRef, "DefaultComponentMarshaller`1", arrayDim, PropertyType.DefaultComponent)
     {
         TypeDefinition? defaultComponentType = typeRef.Resolve();
         
-        if (!WeaverHelper.IsValidBaseForUObject(defaultComponentType))
+        if (!defaultComponentType.IsUObject())
         {
             throw new Exception($"{defaultComponentType.FullName} needs to be a UClass if exposed through UProperty!");
         }
         
         InnerType = new TypeReferenceMetadata(defaultComponentType);
         
-        CustomAttribute upropertyAttribute = WeaverHelper.GetUProperty(customAttributes)!;
+        CustomAttribute upropertyAttribute = PropertyUtilities.GetUProperty(customAttributes)!;
         
-        CustomAttributeArgument? isRootComponentValue = WeaverHelper.FindAttributeField(upropertyAttribute, "RootComponent");
+        CustomAttributeArgument? isRootComponentValue = upropertyAttribute.FindAttributeField("RootComponent");
         if (isRootComponentValue != null)
         {
             IsRootComponent = (bool) isRootComponentValue.Value.Value;
         }
 
-        CustomAttributeArgument? attachmentComponentValue = WeaverHelper.FindAttributeField(upropertyAttribute, "AttachmentComponent");
+        CustomAttributeArgument? attachmentComponentValue = upropertyAttribute.FindAttributeField("AttachmentComponent");
         if (attachmentComponentValue != null)
         {
             AttachmentComponent = (string) attachmentComponentValue.Value.Value;
         }
         
-        CustomAttributeArgument? attachmentSocketValue = WeaverHelper.FindAttributeField(upropertyAttribute, "AttachmentSocket");
+        CustomAttributeArgument? attachmentSocketValue = upropertyAttribute.FindAttributeField("AttachmentSocket");
         if (attachmentSocketValue != null)
         {
             AttachmentSocket = (string) attachmentSocketValue.Value.Value;
@@ -41,7 +47,7 @@ class NativeDataDefaultComponent : NativeDataSimpleType
     }
 
     public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+        FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = BeginSimpleGetter(getter);
         string propertyName = getter.Name.Substring(4);
@@ -59,11 +65,6 @@ class NativeDataDefaultComponent : NativeDataSimpleType
         getter.FinalizeMethod();
     }
 
-    public bool IsRootComponent { get; set; }
-    public string AttachmentComponent { get; set; }
-    public string AttachmentSocket { get; set; }
-    public TypeReferenceMetadata InnerType { get; set; }
-
     public static bool IsDefaultComponent(Collection<CustomAttribute>? customAttributes)
     {
         if (customAttributes == null)
@@ -71,14 +72,14 @@ class NativeDataDefaultComponent : NativeDataSimpleType
             return false;
         }
         
-        var upropertyAttribute = WeaverHelper.GetUProperty(customAttributes);
+        var upropertyAttribute = PropertyUtilities.GetUProperty(customAttributes);
 
         if (upropertyAttribute == null)
         {
             return false;
         }
         
-        CustomAttributeArgument? isDefaultComponent = WeaverHelper.FindAttributeField(upropertyAttribute, "DefaultComponent");
+        CustomAttributeArgument? isDefaultComponent = upropertyAttribute.FindAttributeField("DefaultComponent");
 
         if (isDefaultComponent == null)
         {

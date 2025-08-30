@@ -2,6 +2,7 @@
 using Mono.Cecil.Cil;
 using UnrealSharpWeaver.MetaData;
 using UnrealSharpWeaver.TypeProcessors;
+using UnrealSharpWeaver.Utilities;
 using OpCodes = Mono.Cecil.Cil.OpCodes;
 
 namespace UnrealSharpWeaver.NativeTypes;
@@ -9,9 +10,9 @@ namespace UnrealSharpWeaver.NativeTypes;
 public abstract class NativeDataSimpleType(TypeReference typeRef, string marshallerName, int arrayDim, PropertyType propertyType) 
     : NativeDataType(typeRef, arrayDim, propertyType)
 {
-    protected TypeReference MarshallerClass;
-    protected MethodReference ToNative;
-    protected MethodReference FromNative;
+    protected TypeReference? MarshallerClass;
+    protected MethodReference? ToNative;
+    protected MethodReference? FromNative;
     
     private bool _isReference;
     private AssemblyDefinition? _assembly;
@@ -20,7 +21,7 @@ public abstract class NativeDataSimpleType(TypeReference typeRef, string marshal
 
     protected virtual TypeReference[] GetTypeParams()
     {
-        return [WeaverHelper.ImportType(CSharpType)];
+        return [CSharpType.ImportType()];
     }
 
     public override void PrepareForRewrite(TypeDefinition typeDefinition, PropertyMetaData propertyMetadata,
@@ -28,18 +29,42 @@ public abstract class NativeDataSimpleType(TypeReference typeRef, string marshal
     {
         base.PrepareForRewrite(typeDefinition, propertyMetadata, outer);
         _isReference = propertyMetadata.IsOutParameter;
-        _assembly = WeaverHelper.BindingsAssembly;
         var isGenericMarshaller = marshallerName.Contains('`');
 
         TypeReference[] typeParams = GetTypeParams();
-        
-        MarshallerClass = isGenericMarshaller
-            ? WeaverHelper.FindGenericTypeInAssembly(_assembly, WeaverHelper.UnrealSharpNamespace, marshallerName, typeParams) 
-            : GetTypeInAssembly();
 
+        bool FindMarshaller(AssemblyDefinition assembly)
+        {
+            TypeReference? foundMarshaller = isGenericMarshaller
+                ? assembly.FindGenericType("", marshallerName, typeParams, false) 
+                : GetTypeInAssembly(assembly);
+
+            if (foundMarshaller is null)
+            {
+                return true;
+            }
+            
+            MarshallerClass = foundMarshaller;
+            _assembly = assembly;
+            return false;
+
+        }
+
+        FindMarshaller(CSharpType.Module.Assembly);
+
+        if (MarshallerClass is null || _assembly is null)
+        {
+            AssemblyUtilities.ForEachAssembly(FindMarshaller);
+        }
+        
+        if (MarshallerClass is null)
+        {
+            throw new Exception($"Could not find marshaller class {marshallerName} for type {CSharpType.FullName}");
+        }
+        
         var marshallerTypeDefinition = GetMarshallerTypeDefinition();
-        ToNative = WeaverHelper.FindMethod(marshallerTypeDefinition, "ToNative")!;
-        FromNative = WeaverHelper.FindMethod(marshallerTypeDefinition, "FromNative")!;
+        ToNative = marshallerTypeDefinition.FindMethod("ToNative")!;
+        FromNative = marshallerTypeDefinition.FindMethod("FromNative")!;
         
         if (isGenericMarshaller)
         {
@@ -47,20 +72,18 @@ public abstract class NativeDataSimpleType(TypeReference typeRef, string marshal
             FromNative = FunctionProcessor.MakeMethodDeclaringTypeGeneric(FromNative, typeParams);
         }
         
-        ToNative = WeaverHelper.ImportMethod(ToNative);
-        FromNative = WeaverHelper.ImportMethod(FromNative);
+        ToNative = ToNative.ImportMethod();
+        FromNative = FromNative.ImportMethod();
     }
 
-    public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+    public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr, FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = BeginSimpleGetter(getter);
         WriteMarshalFromNative(processor, type, loadBufferPtr, processor.Create(OpCodes.Ldc_I4_0));
         getter.FinalizeMethod();
     }
 
-    public override void WriteSetter(TypeDefinition type, MethodDefinition setter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+    public override void WriteSetter(TypeDefinition type, MethodDefinition setter, Instruction[] loadBufferPtr, FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = BeginSimpleSetter(setter);
         Instruction loadValue = processor.Create(_isReference ? OpCodes.Ldarga : OpCodes.Ldarg, 1);
@@ -90,7 +113,7 @@ public abstract class NativeDataSimpleType(TypeReference typeRef, string marshal
         
         if (_isReference)
         {
-            Instruction loadInstructionOutParam = WeaverHelper.CreateLoadInstructionOutParam(paramDefinition, propertyType);
+            Instruction loadInstructionOutParam = paramDefinition.CreateLoadInstructionOutParam(PropertyType);
             source.Add(loadInstructionOutParam);
         }
         
@@ -153,47 +176,45 @@ public abstract class NativeDataSimpleType(TypeReference typeRef, string marshal
             else
             {
                 GenericInstanceType generic = (GenericInstanceType)CSharpType;
-                typeParams = [WeaverHelper.UserAssembly.MainModule.ImportReference(generic.GenericArguments[0].Resolve())];
+                typeParams = [WeaverImporter.Instance.CurrentWeavingAssembly.MainModule.ImportReference(generic.GenericArguments[0].Resolve())];
             }
         }
 
         EmitSimpleMarshallerDelegates(processor, marshallerName, typeParams);
     }
 
-    private TypeReference GetTypeInAssembly()
+    private TypeReference? GetTypeInAssembly(AssemblyDefinition assemblyDefinition)
     {
-        // Try to find the marshaller in the bindings assembly
-        var typeInBindingAssembly = WeaverHelper.FindTypeInAssembly(_assembly, marshallerName, WeaverHelper.UnrealSharpNamespace, false);
-        if (typeInBindingAssembly is not null)
-        {
-            return typeInBindingAssembly;
-        }
-        
-        var propType = CSharpType.Resolve();
-            
         // Try to find the marshaller in the bindings again, but with the namespace of the property type.
-        var type = WeaverHelper.FindTypeInAssembly(_assembly, marshallerName, propType.Namespace, false);
+        TypeDefinition? propType = CSharpType.Resolve();
+        TypeReference? type = assemblyDefinition.FindType(marshallerName, propType.Namespace, false);
         if (type is not null)
         {
             return type;
         }
-
-        // Finally, try to find the marshaller in the user assembly.
         
-        _assembly = GetUserAssemblyByPropertyType(propType);
-        return WeaverHelper.FindTypeInAssembly(_assembly, marshallerName, propType.Namespace)!;
-    }
+        // Try to find the marshaller in the bindings assembly. These are unique so we don't need to check the namespace.
+        TypeReference? typeInBindingAssembly = assemblyDefinition.FindType(marshallerName, "", false);
+        if (typeInBindingAssembly is not null)
+        {
+            return typeInBindingAssembly;
+        }
 
-    private AssemblyDefinition GetUserAssemblyByPropertyType(TypeDefinition type)
-    {
-        var propertyTypeName = type.Module.Assembly.FullName;
-        return WeaverHelper.UserAssembly.FullName == propertyTypeName
-            ? WeaverHelper.UserAssembly
-            : WeaverHelper.WeavedAssemblies.First(x => x.FullName == propertyTypeName);
+        return null;
     }
 
     private TypeDefinition GetMarshallerTypeDefinition()
     {
+        if (MarshallerClass is null)
+        {
+            throw new Exception($"Marshaller class is null for type {CSharpType.FullName}");
+        }
+        
+        if (_assembly is null)
+        {
+            throw new Exception($"Could not find assembly for marshaller {MarshallerClass.Name}");
+        }
+        
         return GetMarshallerTypeDefinition(_assembly, MarshallerClass);
     }
 }

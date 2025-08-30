@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 
@@ -338,7 +338,7 @@ public partial struct FVector4
     /// <param name="obj">The Object to compare against.</param>
     /// <returns>True if the Object is equal to this Vector4; False otherwise.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public override bool Equals(object obj)
+    public override bool Equals(object? obj)
     {
         if (obj is not FVector4)
         {
@@ -379,16 +379,16 @@ public partial struct FVector4
         StringBuilder sb = new StringBuilder();
         string separator = NumberFormatInfo.GetInstance(formatProvider).NumberGroupSeparator;
         sb.Append('<');
-        sb.Append(this.X.ToString(format, formatProvider));
+        sb.Append(X.ToString(format, formatProvider));
         sb.Append(separator);
         sb.Append(' ');
-        sb.Append(this.Y.ToString(format, formatProvider));
+        sb.Append(Y.ToString(format, formatProvider));
         sb.Append(separator);
         sb.Append(' ');
-        sb.Append(this.Z.ToString(format, formatProvider));
+        sb.Append(Z.ToString(format, formatProvider));
         sb.Append(separator);
         sb.Append(' ');
-        sb.Append(this.W.ToString(format, formatProvider));
+        sb.Append(W.ToString(format, formatProvider));
         sb.Append('>');
         return sb.ToString();
     }

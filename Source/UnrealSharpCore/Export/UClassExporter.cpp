@@ -1,16 +1,7 @@
 ﻿#include "UClassExporter.h"
-
 #include "CSManager.h"
 #include "UnrealSharpCore/TypeGenerator/Register/TypeInfo/CSClassInfo.h"
 #include "UnrealSharpCore/UnrealSharpCore.h"
-
-void UUClassExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
-{
-	EXPORT_FUNCTION(GetDefaultFromName)
-	EXPORT_FUNCTION(GetDefaultFromInstance)
-	EXPORT_FUNCTION(GetNativeFunctionFromClassAndName)
-	EXPORT_FUNCTION(GetNativeFunctionFromInstanceAndName)
-}
 
 UFunction* UUClassExporter::GetNativeFunctionFromClassAndName(const UClass* Class, const char* FunctionName)
 {
@@ -38,19 +29,18 @@ UFunction* UUClassExporter::GetNativeFunctionFromInstanceAndName(const UObject* 
 
 void* UUClassExporter::GetDefaultFromName(const char* AssemblyName, const char* Namespace, const char* ClassName)
 {
-	TSharedPtr<FCSAssembly> Assembly = UCSManager::Get().FindOrLoadAssembly(AssemblyName);
-	FCSFieldName FieldName(Namespace, ClassName);
+	UCSAssembly* Assembly = UCSManager::Get().FindOrLoadAssembly(AssemblyName);
+	FCSFieldName FieldName(ClassName, Namespace);
 	
-	UClass* Class = Assembly->FindClass(FieldName);
+	UClass* Class = Assembly->FindType<UClass>(FieldName);
 	
 	if (!IsValid(Class))
 	{
-		ensureAlways("Failed to get Class from name");
+		UE_LOGFMT(LogUnrealSharp, Warning, "Failed to get default object. ClassName: {0}", *FieldName.GetName());
 		return nullptr;
 	}
-
-	UObject* CDO = Class->GetDefaultObject();
-	return UCSManager::Get().FindManagedObject(CDO).GetPointer();
+	
+	return UCSManager::Get().FindManagedObject(Class->GetDefaultObject());
 }
 
 void* UUClassExporter::GetDefaultFromInstance(UObject* Object)
@@ -70,5 +60,5 @@ void* UUClassExporter::GetDefaultFromInstance(UObject* Object)
 		CDO = Object->GetClass()->GetDefaultObject();
 	}
 	
-	return UCSManager::Get().FindManagedObject(CDO).GetPointer();
+	return UCSManager::Get().FindManagedObject(CDO);
 }

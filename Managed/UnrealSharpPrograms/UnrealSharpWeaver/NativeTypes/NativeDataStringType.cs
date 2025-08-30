@@ -1,14 +1,15 @@
 ﻿using Mono.Cecil;
 using Mono.Cecil.Cil;
 using UnrealSharpWeaver.MetaData;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.NativeTypes;
 
 class NativeDataStringType(TypeReference typeRef, int arrayDim) : NativeDataType(typeRef, arrayDim, PropertyType.String)
 {
-    private static MethodReference _toNative;
-    private static MethodReference _fromNative;
-    private static MethodReference _destructInstance;
+    private static MethodReference? _toNative;
+    private static MethodReference? _fromNative;
+    private static MethodReference? _destructInstance;
     private static AssemblyDefinition? _userAssembly;
 
     public override void PrepareForRewrite(TypeDefinition typeDefinition, PropertyMetaData propertyMetadata,
@@ -21,10 +22,10 @@ class NativeDataStringType(TypeReference typeRef, int arrayDim) : NativeDataType
             return;
         }
         
-        TypeDefinition marshallerType = WeaverHelper.FindTypeInAssembly(WeaverHelper.BindingsAssembly, "StringMarshaller", WeaverHelper.UnrealSharpNamespace)!.Resolve();
-        _toNative = WeaverHelper.FindMethod(marshallerType, "ToNative")!;
-        _fromNative = WeaverHelper.FindMethod(marshallerType, "FromNative")!;
-        _destructInstance = WeaverHelper.FindMethod(marshallerType, "DestructInstance")!;
+        TypeDefinition marshallerType = WeaverImporter.Instance.UnrealSharpCoreAssembly.FindType("StringMarshaller", WeaverImporter.UnrealSharpCoreMarshallers)!.Resolve();
+        _toNative = marshallerType.FindMethod("ToNative")!;
+        _fromNative = marshallerType.FindMethod("FromNative")!;
+        _destructInstance = marshallerType.FindMethod("DestructInstance")!;
     }
 
     public override void EmitFixedArrayMarshallerDelegates(ILProcessor processor, TypeDefinition type)
@@ -33,7 +34,7 @@ class NativeDataStringType(TypeReference typeRef, int arrayDim) : NativeDataType
     }
 
     public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+        FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = BeginSimpleGetter(getter);
         WriteMarshalFromNative(processor, type, loadBufferPtr, processor.Create(OpCodes.Ldc_I4_0));
@@ -41,7 +42,7 @@ class NativeDataStringType(TypeReference typeRef, int arrayDim) : NativeDataType
     }
 
     public override void WriteSetter(TypeDefinition type, MethodDefinition setter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+        FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = BeginSimpleSetter(setter);
         Instruction loadValue = processor.Create(OpCodes.Ldarg_1);
@@ -98,7 +99,7 @@ class NativeDataStringType(TypeReference typeRef, int arrayDim) : NativeDataType
         IList<Instruction> cleanupInstructions = new List<Instruction>(); ;
         cleanupInstructions.Add(Instruction.Create(OpCodes.Ldloc_1));
         cleanupInstructions.Add(offsteField);
-        cleanupInstructions.Add(Instruction.Create(OpCodes.Call, WeaverHelper.IntPtrAdd));
+        cleanupInstructions.Add(Instruction.Create(OpCodes.Call, WeaverImporter.Instance.IntPtrAdd));
         cleanupInstructions.Add(loadArrayIndex);
         cleanupInstructions.Add(processor.Create(OpCodes.Call, _destructInstance));
         
@@ -133,9 +134,9 @@ class NativeDataStringType(TypeReference typeRef, int arrayDim) : NativeDataType
 
     private static bool IsInitialized()
     {
-        if (ReferenceEquals(_userAssembly, WeaverHelper.UserAssembly)) return true;
+        if (ReferenceEquals(_userAssembly, WeaverImporter.Instance.CurrentWeavingAssembly)) return true;
         
-        _userAssembly = WeaverHelper.UserAssembly;
+        _userAssembly = WeaverImporter.Instance.CurrentWeavingAssembly;
         return false;
     }
 }

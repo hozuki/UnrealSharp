@@ -1,26 +1,28 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using UnrealSharp.Interop;
 
 namespace UnrealSharp.CoreUObject;
 
-[StructLayout(LayoutKind.Sequential)]
 public partial struct FRandomStream
 {
+	public int InitialSeed { get; private set; }
+	public uint Seed { get; private set; }
+	
 	public FRandomStream(int initialSeed)
 	{
 		InitialSeed = initialSeed;
-		Seed = initialSeed;
+		Seed = (uint) initialSeed;
 	}
 	
 	public void Initialize(int initialSeed)
 	{
 		InitialSeed = initialSeed;
-		Seed = initialSeed;
+		Seed = (uint) initialSeed;
 	}
 	
 	public void Reset()
 	{
-		Seed = InitialSeed;
+		Seed = (uint) InitialSeed;
 	}
 	
 	public static bool operator ==(FRandomStream a, FRandomStream b)
@@ -38,7 +40,7 @@ public partial struct FRandomStream
 		return InitialSeed == other.InitialSeed && Seed == other.Seed;
 	}
 
-	public override bool Equals(object obj)
+	public override bool Equals(object? obj)
 	{
 		return obj is FRandomStream other && Equals(other);
 	}

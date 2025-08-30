@@ -2,7 +2,7 @@
 
 #include "CSFieldName.h"
 
-struct FCSAssembly;
+class UCSAssembly;
 
 struct FCSTypeReferenceMetaData
 {
@@ -12,13 +12,15 @@ struct FCSTypeReferenceMetaData
 	FCSFieldName FieldName;
 	FName AssemblyName;
 
-	TSharedPtr<FCSAssembly> GetOwningAssemblyChecked() const;
+	UCSAssembly* GetOwningAssemblyChecked() const;
 	
 	UClass* GetOwningClass() const;
 	UScriptStruct* GetOwningStruct() const;
 	UEnum* GetOwningEnum() const;
 	UClass* GetOwningInterface() const;
+	UDelegateFunction* GetOwningDelegate() const;
 	UPackage* GetOwningPackage() const;
+	bool IsValid() const { return FieldName.IsValid() && AssemblyName != NAME_None; }
 
 	TMap<FString, FString> MetaData;
 	

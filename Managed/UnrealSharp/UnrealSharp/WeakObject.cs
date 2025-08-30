@@ -1,5 +1,6 @@
 ﻿using System.Runtime.InteropServices;
-using UnrealSharp.Attributes;
+using UnrealSharp.Core;
+using UnrealSharp.Core.Attributes;
 using UnrealSharp.CoreUObject;
 using UnrealSharp.Interop;
 
@@ -30,6 +31,11 @@ public struct TWeakObjectPtr<T> : IEquatable<TWeakObjectPtr<T>> where T : UObjec
     { 
         FWeakObjectPtrExporter.CallSetObject(ref Data, obj?.NativeObject ?? IntPtr.Zero);
     }
+
+    internal TWeakObjectPtr(IntPtr nativePtr)
+    {
+        FWeakObjectPtrExporter.CallSetObject(ref Data, nativePtr);
+    }
     
     internal TWeakObjectPtr(WeakObjectData data)
     {
@@ -49,7 +55,7 @@ public struct TWeakObjectPtr<T> : IEquatable<TWeakObjectPtr<T>> where T : UObjec
     private T? Get()
     {
         IntPtr handle = FWeakObjectPtrExporter.CallGetObject(Data);
-        return GcHandleUtilities.GetObjectFromHandlePtr<T>(handle);
+        return GCHandleUtilities.GetObjectFromHandlePtr<T>(handle);
     }
 
     /// <summary>
@@ -83,7 +89,7 @@ public struct TWeakObjectPtr<T> : IEquatable<TWeakObjectPtr<T>> where T : UObjec
     }
 
     /// <inheritdoc />
-    public override bool Equals(object obj)
+    public override bool Equals(object? obj)
     {
         if (obj is TWeakObjectPtr<T> other)
         {

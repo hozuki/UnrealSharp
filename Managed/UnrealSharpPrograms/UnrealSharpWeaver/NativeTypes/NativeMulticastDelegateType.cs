@@ -2,6 +2,7 @@
 using Mono.Cecil.Cil;
 using UnrealSharpWeaver.MetaData;
 using UnrealSharpWeaver.TypeProcessors;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.NativeTypes;
 
@@ -23,19 +24,20 @@ class NativeDataMulticastDelegate : NativeDataBaseDelegateType
     public override void WritePostInitialization(ILProcessor processor, PropertyMetaData propertyMetadata,
         Instruction loadNativePointer, Instruction setNativePointer)
     {
-        if (Signature.Parameters.Length == 0)
+        if (!Signature.HasParameters)
         {
             return;
         }
         
         TypeReference foundType = GetWrapperType(delegateType);
-        MethodReference? initializeDelegateMethod = WeaverHelper.FindMethod(foundType.Resolve(), UnrealDelegateProcessor.InitializeUnrealDelegate);
         processor.Append(loadNativePointer);
+        
+        MethodReference initializeDelegateMethod = UnrealDelegateProcessor.FindOrCreateInitializeDelegate(foundType.Resolve());
         processor.Emit(OpCodes.Call, initializeDelegateMethod);
     }
 
     public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+        FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = BeginSimpleGetter(getter);
         

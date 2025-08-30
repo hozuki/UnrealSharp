@@ -1,4 +1,4 @@
-using System.Collections.Immutable;
+﻿using System.Collections.Immutable;
 using System.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
@@ -9,7 +9,7 @@ namespace UnrealSharp.SourceGenerators.CodeAnalyzers;
 public class UFunctionConflictAnalyzer : DiagnosticAnalyzer
 {
     private static readonly DiagnosticDescriptor Rule = new(
-        "AN0003",
+        "US0012",
         "Conflicting UFunction Attribute",
         "Method '{0}' in class '{1}' should not have a UFunction attribute because it is already defined in the interface '{2}'",
         "Usage",
@@ -39,7 +39,7 @@ public class UFunctionConflictAnalyzer : DiagnosticAnalyzer
             foreach (IMethodSymbol? interfaceMethod in typeSymbol.GetMembers().OfType<IMethodSymbol>())
             {
                 ISymbol? implementation = methodSymbol.ContainingType.FindImplementationForInterfaceMember(interfaceMethod);
-                if (implementation?.Equals(methodSymbol) == true)
+                if (SymbolEqualityComparer.Default.Equals(implementation, methodSymbol))
                 {
                     CheckForUFunctionConflict(context, methodSymbol, interfaceMethod);
                 }

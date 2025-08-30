@@ -86,6 +86,23 @@ public partial class AActor
     /// <param name="class">Class of the component to get</param>
     /// <param name="bManualAttachment">Whether to manually attach the component</param>
     /// <param name="relativeTransform">Set the relative transform of the component</param>
+    /// <param name="initializerFunc"> The function to initialize the component </param>
+    /// <typeparam name="T">Class of the component to add</typeparam>
+    /// <returns>The component</returns>
+    public T AddComponentByClass<T>(TSubclassOf<UActorComponent> @class, bool bManualAttachment, FTransform relativeTransform, Action<T> initializerFunc) where T : UActorComponent
+    {
+        T component = (AddComponentByClass(@class, bManualAttachment, relativeTransform, deferredFinish: true) as T)!;
+        initializerFunc(component);
+        FinishAddComponent(component, bManualAttachment, relativeTransform);
+        return component;
+    }
+    
+    /// <summary>
+    /// Adds a component to the actor by class.
+    /// </summary>
+    /// <param name="class">Class of the component to get</param>
+    /// <param name="bManualAttachment">Whether to manually attach the component</param>
+    /// <param name="relativeTransform">Set the relative transform of the component</param>
     /// <returns>The component if added, otherwise null</returns>
     public UActorComponent AddComponentByClass(TSubclassOf<UActorComponent> @class, bool bManualAttachment, FTransform relativeTransform) 
         => AddComponentByClass(@class, bManualAttachment, relativeTransform, deferredFinish: false);
@@ -129,6 +146,22 @@ public partial class AActor
     public bool SetActorLocation(FVector newLocation)
     {
         return SetActorLocation(newLocation, false, out _, false);
+    }
+    
+    /// <summary>
+    /// Set the Actor's rotation instantly to the specified rotation.
+    /// </summary>
+    public bool SetActorRotation(FRotator newRotation)
+    {
+        return SetActorRotation(newRotation, false);
+    }
+    
+    /// <summary>
+    /// Set the Actors transform to the specified one.
+    /// </summary>
+    public bool SetActorTransform(FTransform newTransform)
+    {
+        return SetActorTransform(newTransform, false, out _, false);
     }
     
     /// <summary>

@@ -1,7 +1,9 @@
 #pragma once
 #include "KismetCompiler.h"
 
-struct FCSharpClassInfo;
+struct FCSClassMetaData;
+struct FCSPropertyMetaData;
+struct FCSClassInfo;
 class UCSClass;
 class UCSBlueprint;
 
@@ -22,14 +24,20 @@ public:
 protected:
 	typedef FKismetCompilerContext Super;
 private:
-	void TryValidateSimpleConstructionScript(const TSharedPtr<const FCSharpClassInfo>& ClassInfo) const;
+	void TryValidateSimpleConstructionScript(const TSharedPtr<const FCSClassInfo>& ClassInfo) const;
 	void GenerateFunctions() const;
 	UCSClass* GetMainClass() const;
-	TSharedPtr<const FCSharpClassInfo> GetClassInfo() const;
+	
+	TSharedPtr<const FCSClassInfo> GetClassInfo() const;
+	TSharedPtr<const FCSClassMetaData> GetTypeMetaData() const;
 
 	bool IsDeveloperSettings() const;
 	void TryInitializeAsDeveloperSettings(const UClass* Class) const;
 	void TryDeinitializeAsDeveloperSettings(UObject* Settings) const;
 	void ApplyMetaData();
+
+	static bool NeedsToFakeNativeClass(UClass* Class);
+
+	void CreateDummyBlueprintVariables(const TArray<FCSPropertyMetaData>& Properties) const;
 };
 

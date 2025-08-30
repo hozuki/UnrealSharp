@@ -1,39 +1,43 @@
-﻿using System.Runtime.CompilerServices;
+﻿using System.Text.Json.Serialization;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using UnrealSharpWeaver.NativeTypes;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.MetaData;
 
 public class PropertyMetaData : BaseMetaData
 {
-    public PropertyFlags PropertyFlags { get; set; }
-    public NativeDataType PropertyDataType { get; set; }
-    public string RepNotifyFunctionName { get; set; }
-    public LifetimeCondition LifetimeCondition { get; set; }
-    public string BlueprintSetter { get; set; }
-    public string BlueprintGetter { get; set; }
+    public PropertyFlags PropertyFlags { get; set; } = PropertyFlags.None;
+    public NativeDataType PropertyDataType { get; set; } = null!;
+    public string RepNotifyFunctionName { get; set; } = string.Empty;
+    public LifetimeCondition LifetimeCondition { get; set; } = LifetimeCondition.None;
+    public string BlueprintSetter { get; set; } = string.Empty;
+    public string BlueprintGetter { get; set; } = string.Empty;
+    public bool HasCustomAccessors { get; set; } = false;
+    [JsonIgnore]
+    public PropertyDefinition? GeneratedAccessorProperty { get; set; } = null;
 
     // Non-serialized for JSON
-    public FieldDefinition PropertyOffsetField;
+    public FieldDefinition? PropertyOffsetField;
     public FieldDefinition? NativePropertyField;
-    public readonly MemberReference MemberRef;
+    public readonly MemberReference? MemberRef;
     public bool IsOutParameter => (PropertyFlags & PropertyFlags.OutParm) == PropertyFlags.OutParm;
     public bool IsReferenceParameter => (PropertyFlags & PropertyFlags.ReferenceParm) == PropertyFlags.ReferenceParm;
     public bool IsReturnParameter => (PropertyFlags & PropertyFlags.ReturnParm) == PropertyFlags.ReturnParm;
     public bool IsInstancedReference => (PropertyFlags & PropertyFlags.InstancedReference) == PropertyFlags.InstancedReference;
     // End non-serialized
     
-    private PropertyMetaData(MemberReference memberRef) : base(memberRef, WeaverHelper.UPropertyAttribute)
+    private PropertyMetaData(MemberReference memberRef) : base(memberRef, PropertyUtilities.UPropertyAttribute)
     {
-        
+
     }
 
     private PropertyMetaData(TypeReference typeRef, string paramName, ParameterType modifier) : this(typeRef)
     {
         MemberRef = typeRef;
         Name = paramName;
-        PropertyDataType = WeaverHelper.GetDataType(typeRef, paramName, null);
+        PropertyDataType = typeRef.GetDataType(paramName, null);
         
         PropertyFlags flags = PropertyFlags.None;
         
@@ -70,14 +74,31 @@ public class PropertyMetaData : BaseMetaData
             throw new InvalidPropertyException(property, "Unreal properties must have a default get method");
         }
         
-        if (!WeaverHelper.MethodIsCompilerGenerated(getter))
-        {
-            throw new InvalidPropertyException(property, "Getter can not have a body for Unreal properties");
-        }
+        // Check if we have custom accessors
+        bool hasCustomGetter = !getter.MethodIsCompilerGenerated();
+        bool hasCustomSetter = setter != null && !setter.MethodIsCompilerGenerated();
 
-        if (setter != null && !WeaverHelper.MethodIsCompilerGenerated(getter))
+        HasCustomAccessors = hasCustomGetter || hasCustomSetter;
+
+        // Allow custom getter/setter implementations
+        if (!HasCustomAccessors)
         {
-            throw new InvalidPropertyException(property, "Setter can not have a body for Unreal properties");
+            // Only throw exception if not a custom accessor
+            if (!getter.MethodIsCompilerGenerated())
+            {
+                throw new InvalidPropertyException(property, "Getter can not have a body for Unreal properties unless it's a custom accessor");
+            }
+
+            if (setter != null && !setter.MethodIsCompilerGenerated())
+            {
+                throw new InvalidPropertyException(property, "Setter can not have a body for Unreal properties unless it's a custom accessor");
+            }
+        }
+        else
+        {
+            // Register custom accessors as UFunctions if they have BlueprintGetter/Setter specified
+            RegisterPropertyAccessorAsUFunction(property.GetMethod, true);
+            RegisterPropertyAccessorAsUFunction(property.SetMethod, false);
         }
         
         if (getter.IsPrivate && PropertyFlags.HasFlag(PropertyFlags.BlueprintVisible))
@@ -100,45 +121,45 @@ public class PropertyMetaData : BaseMetaData
     private void Initialize(IMemberDefinition property, TypeReference propertyType)
     {
         Name = property.Name;
-        PropertyDataType = WeaverHelper.GetDataType(propertyType, property.FullName, property.CustomAttributes);
+        PropertyDataType = propertyType.GetDataType(property.FullName, property.CustomAttributes);
         PropertyFlags flags = (PropertyFlags) GetFlags(property, "PropertyFlagsMapAttribute");
         
-        CustomAttribute? upropertyAttribute = WeaverHelper.FindAttribute(property.CustomAttributes, "UPropertyAttribute");
+        CustomAttribute? upropertyAttribute = property.GetUProperty();
         if (upropertyAttribute == null)
         {
             return;
         }
 
-        CustomAttributeArgument? blueprintSetterArgument = WeaverHelper.FindAttributeField(upropertyAttribute, "BlueprintSetter");
+        CustomAttributeArgument? blueprintSetterArgument = upropertyAttribute.FindAttributeField("BlueprintSetter");
         if (blueprintSetterArgument.HasValue)
         {
             BlueprintSetter = (string) blueprintSetterArgument.Value.Value;
         }
         
-        CustomAttributeArgument? blueprintGetterArgument = WeaverHelper.FindAttributeField(upropertyAttribute, "BlueprintGetter");
+        CustomAttributeArgument? blueprintGetterArgument = upropertyAttribute.FindAttributeField("BlueprintGetter");
         if (blueprintGetterArgument.HasValue)
         {
             BlueprintGetter = (string) blueprintGetterArgument.Value.Value;
         }
         
-        CustomAttributeArgument? lifetimeConditionField = WeaverHelper.FindAttributeField(upropertyAttribute, "LifetimeCondition");
+        CustomAttributeArgument? lifetimeConditionField = upropertyAttribute.FindAttributeField("LifetimeCondition");
         if (lifetimeConditionField.HasValue)
         {
             LifetimeCondition = (LifetimeCondition) lifetimeConditionField.Value.Value;
         }
         
-        CustomAttributeArgument? notifyMethodArgument = WeaverHelper.FindAttributeField(upropertyAttribute, "ReplicatedUsing");
+        CustomAttributeArgument? notifyMethodArgument = upropertyAttribute.FindAttributeField("ReplicatedUsing");
         if (notifyMethodArgument.HasValue)
         {
             string notifyMethodName = (string) notifyMethodArgument.Value.Value;
-            MethodReference? notifyMethod = WeaverHelper.FindMethod(property.DeclaringType, notifyMethodName);
+            MethodReference? notifyMethod = property.DeclaringType.FindMethod(notifyMethodName);
             
             if (notifyMethod == null)
             {
                 throw new InvalidPropertyException(property, $"RepNotify method '{notifyMethodName}' not found on {property.DeclaringType.Name}");
             }
             
-            if (!WeaverHelper.IsUFunction(notifyMethod.Resolve()))
+            if (!notifyMethod.Resolve().IsUFunction())
             {
                 throw new InvalidPropertyException(property, $"RepNotify method '{notifyMethodName}' needs to be declared as a UFunction.");
             }
@@ -198,28 +219,73 @@ public class PropertyMetaData : BaseMetaData
     {
         processor.Append(loadNativeType);
         processor.Emit(OpCodes.Ldstr, Name);
-        processor.Emit(OpCodes.Call, WeaverHelper.GetNativePropertyFromNameMethod);
+        processor.Emit(OpCodes.Call, WeaverImporter.Instance.GetNativePropertyFromNameMethod);
         processor.Append(setPropertyPointer);
     }
     
     public void InitializePropertyOffsets(ILProcessor processor, Instruction loadNativeType)
     {
         processor.Append(loadNativeType);
-        processor.Emit(OpCodes.Call, WeaverHelper.GetPropertyOffset);
+        processor.Emit(OpCodes.Call, WeaverImporter.Instance.GetPropertyOffset);
         processor.Emit(OpCodes.Stsfld, PropertyOffsetField);
     }
     
-    public PropertyDefinition FindPropertyDefinition(TypeDefinition type)
+    public static PropertyMetaData FromTypeReference(TypeReference typeRef, string paramName, ParameterType modifier = ParameterType.None, ParameterDefinition? parameterDefinition = null)
     {
-        PropertyDefinition[] definitions = (from propDef in type.Properties
-            where propDef.Name == Name
-            select propDef).ToArray();
-
-        return definitions.Length > 0 ? definitions[0] : null;
+        var metadata = new PropertyMetaData(typeRef, paramName, modifier);
+        if (parameterDefinition is null) return metadata;
+        metadata.AddMetaData(parameterDefinition);
+        metadata.AddMetaTagsNamespace(parameterDefinition);
+        return metadata;
     }
     
-    public static PropertyMetaData FromTypeReference(TypeReference typeRef, string paramName, ParameterType modifier = ParameterType.None)
+    private void RegisterPropertyAccessorAsUFunction(MethodDefinition accessorMethod, bool isGetter)
     {
-        return new PropertyMetaData(typeRef, paramName, modifier);
+        if (accessorMethod == null)
+        {
+            return;
+        }
+
+        // Set the appropriate blueprint accessor name based on getter or setter
+        if (isGetter)
+        {
+            BlueprintGetter = accessorMethod.Name;
+        }
+        else
+        {
+            BlueprintSetter = accessorMethod.Name;
+        }
+
+        // Add UFunction attribute if not already present
+        if (!accessorMethod.IsUFunction())
+        {
+            var ufunctionCtor = WeaverImporter.Instance.CurrentWeavingAssembly.MainModule.ImportReference(
+                WeaverImporter.Instance.UFunctionAttributeConstructor);
+
+            // Create constructor arguments array
+            var ctorArgs = new[]
+            {
+                // First argument - FunctionFlags (combine BlueprintCallable with BlueprintPure for getters)
+                new CustomAttributeArgument(
+                    WeaverImporter.Instance.UInt64TypeRef,
+                    (ulong)(isGetter 
+                        ? EFunctionFlags.BlueprintCallable | EFunctionFlags.BlueprintPure 
+                        : EFunctionFlags.BlueprintCallable))
+            };
+
+            var ufunctionAttribute = new CustomAttribute(ufunctionCtor)
+            {
+                ConstructorArguments = { ctorArgs[0] }
+            };
+
+            accessorMethod.CustomAttributes.Add(ufunctionAttribute);
+            
+            var blueprintInternalUseOnlyCtor = WeaverImporter.Instance.CurrentWeavingAssembly.MainModule.ImportReference(
+                WeaverImporter.Instance.BlueprintInternalUseAttributeConstructor);
+            accessorMethod.CustomAttributes.Add(new CustomAttribute(blueprintInternalUseOnlyCtor));
+        }
+
+        // Make the method public to be accessible from Blueprint
+        accessorMethod.Attributes = (accessorMethod.Attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Public;
     }
 }

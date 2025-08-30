@@ -1,15 +1,6 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
-
-#include "UFunctionExporter.h"
-
+﻿#include "UFunctionExporter.h"
 #include "UnrealSharpCore.h"
-
-void UUFunctionExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
-{
-	EXPORT_FUNCTION(GetNativeFunctionParamsSize)
-	EXPORT_FUNCTION(CreateNativeFunctionCustomStructSpecialization)
-	EXPORT_FUNCTION(InitializeFunctionParams)
-}
+#include "Utils/CSClassUtilities.h"
 
 uint16 UUFunctionExporter::GetNativeFunctionParamsSize(const UFunction* NativeFunction)
 {
@@ -96,5 +87,16 @@ void UUFunctionExporter::InitializeFunctionParams(UFunction* NativeFunction, voi
 	{
 		PropIt->InitializeValue_InContainer(Params);
 	}
+}
+
+bool UUFunctionExporter::HasBlueprintEventBeenImplemented(const UFunction* NativeFunction)
+{
+	if (!IsValid(NativeFunction))
+	{
+		return false;
+	}
+
+	UClass* FunctionOwner = NativeFunction->GetOwnerClass();
+	return !FCSClassUtilities::IsNativeClass(FunctionOwner);
 }
 

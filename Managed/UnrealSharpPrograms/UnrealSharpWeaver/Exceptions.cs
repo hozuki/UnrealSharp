@@ -10,7 +10,7 @@ class InvalidConstructorException(MethodDefinition constructor, string message) 
 class ConstructorNotFoundException(TypeDefinition type, string message) : WeaverProcessError(message, ErrorEmitter.GetSequencePointFromMemberDefinition(type));
 
 [Serializable]
-class InvalidUnrealClassException(string propertyName, SequencePoint sequencePoint, string message) : WeaverProcessError($"Class '{propertyName}' is invalid as a unreal class: {message}",
+class InvalidUnrealClassException(string propertyName, SequencePoint? sequencePoint, string message) : WeaverProcessError($"Class '{propertyName}' is invalid as a unreal class: {message}",
         sequencePoint)
 {
     public InvalidUnrealClassException(TypeDefinition klass, string message)
@@ -29,7 +29,7 @@ class InvalidUnrealEnumException(TypeDefinition enumType, string message) : Weav
     ErrorEmitter.GetSequencePointFromMemberDefinition(enumType));
 
 [Serializable]
-class InvalidPropertyException(string propertyName, SequencePoint sequencePoint, string message)
+class InvalidPropertyException(string propertyName, SequencePoint? sequencePoint, string message)
     : WeaverProcessError($"Property '{propertyName}' is invalid for unreal property: {message}",
         sequencePoint)
 {
@@ -41,18 +41,9 @@ class InvalidPropertyException(string propertyName, SequencePoint sequencePoint,
 
 
 [Serializable]
-class InvalidUnrealFunctionException(MethodDefinition method, string message, Exception innerException = null)
-    : WeaverProcessError($"Method '{method.Name}' is invalid for unreal function: {message}", innerException,
+class InvalidUnrealFunctionException(MethodDefinition method, string message)
+    : WeaverProcessError($"Method '{method.Name}' is invalid for unreal function: {message}", null,
         ErrorEmitter.GetSequencePointFromMemberDefinition(method));
-
-[Serializable]
-class InvalidEnumMemberException(
-    TypeDefinition enom,
-    FieldReference field,
-    string message,
-    Exception innerException = null)
-    : WeaverProcessError($"Enum '{enom.Name}' has invalid field '{field.Name}': {message}",
-        innerException, ErrorEmitter.GetSequencePointFromMemberDefinition(enom));
 
 [Serializable]
 class NotDerivableClassException(TypeDefinition klass, TypeDefinition superKlass) : WeaverProcessError(
@@ -75,4 +66,4 @@ class UnsupportedPropertyInitializerException(PropertyDefinition property) : Wea
 class RewriteException(TypeDefinition type, string message) : WeaverProcessError($"{type.FullName}: {message}", ErrorEmitter.GetSequencePointFromMemberDefinition(type));
 
 [Serializable]
-class InvalidAttributeException(TypeDefinition attributeType, SequencePoint point, string message) : WeaverProcessError($"Invalid attribute class {attributeType.Name}: {message}", point);
+class InvalidAttributeException(TypeDefinition attributeType, SequencePoint? point, string message) : WeaverProcessError($"Invalid attribute class {attributeType.Name}: {message}", point);

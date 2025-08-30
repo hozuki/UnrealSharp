@@ -14,12 +14,17 @@ public static class PropertyProcessor
         TypeDefinition type,
         IEnumerable<PropertyMetaData> properties)
     {
-        var removedBackingFields = new Dictionary<string, (PropertyMetaData, PropertyDefinition, FieldDefinition, FieldDefinition)>();
+        var removedBackingFields = new Dictionary<string, (PropertyMetaData, PropertyDefinition, FieldDefinition, FieldDefinition?)>();
 
         foreach (PropertyMetaData prop in properties)
         {
-            FieldDefinition offsetField = AddOffsetField(type, prop, WeaverHelper.Int32TypeRef);
-            FieldDefinition? nativePropertyField = AddNativePropertyField(type, prop, WeaverHelper.IntPtrType);
+            if (prop.HasCustomAccessors)
+            {
+                continue;
+            }
+            
+            FieldDefinition offsetField = AddOffsetField(type, prop, WeaverImporter.Instance.Int32TypeRef);
+            FieldDefinition? nativePropertyField = AddNativePropertyField(type, prop, WeaverImporter.Instance.IntPtrType);
             
             propertyOffsetsToInitialize.Add(Tuple.Create(offsetField, prop));
             
@@ -28,6 +33,11 @@ public static class PropertyProcessor
                 prop.NativePropertyField = nativePropertyField;
                 propertyPointersToInitialize.Add(Tuple.Create(nativePropertyField, prop));
             }
+
+            if (prop.MemberRef == null)
+            {
+                throw new InvalidDataException($"Property '{prop.Name}' does not have a member reference");
+            }
             
             prop.PropertyDataType.PrepareForRewrite(type, prop, prop.MemberRef);
 
@@ -35,9 +45,12 @@ public static class PropertyProcessor
             
             if (prop.MemberRef.Resolve() is PropertyDefinition propertyRef)
             {
+                // Standard property handling
                 prop.PropertyDataType.WriteGetter(type, propertyRef.GetMethod, loadBuffer, nativePropertyField);
-                prop.PropertyDataType.WriteSetter(type, propertyRef.SetMethod, loadBuffer, nativePropertyField);
-
+                if (propertyRef.SetMethod is not null) {
+                  prop.PropertyDataType.WriteSetter(type, propertyRef.SetMethod, loadBuffer, nativePropertyField);
+                }
+                
                 string backingFieldName = RemovePropertyBackingField(type, prop);
                 removedBackingFields.Add(backingFieldName, (prop, propertyRef, offsetField, nativePropertyField));
             }
@@ -48,11 +61,11 @@ public static class PropertyProcessor
         RemoveBackingFieldReferences(type, removedBackingFields);
     }
     
-    static void RemoveBackingFieldReferences(TypeDefinition type, Dictionary<string, (PropertyMetaData, PropertyDefinition, FieldDefinition, FieldDefinition)> strippedFields)
+    private static void RemoveBackingFieldReferences(TypeDefinition type, Dictionary<string, (PropertyMetaData, PropertyDefinition, FieldDefinition, FieldDefinition?)> strippedFields)
     {
-        foreach (var ctor in type.GetConstructors().ToList())
+        foreach (MethodDefinition? method in type.GetConstructors().ToArray())
         {
-            if (!ctor.HasBody)
+            if (!method.HasBody)
             {
                 continue;
             }
@@ -61,7 +74,7 @@ public static class PropertyProcessor
             var alteredInstructions = new List<Instruction>();
             var deferredInstructions = new List<Instruction>();
 
-            foreach (var instr in ctor.Body.Instructions)
+            foreach (Instruction? instr in method.Body.Instructions)
             {
                 alteredInstructions.Add(instr);
 
@@ -77,34 +90,48 @@ public static class PropertyProcessor
                 }
 
                 if (!strippedFields.TryGetValue(field.Name, out (PropertyMetaData meta, PropertyDefinition def, FieldDefinition offsetField,
-                        FieldDefinition nativePropertyField) prop))
+                        FieldDefinition? nativePropertyField) prop))
                 {
                     continue;
                 }
-
-                // for now, we only handle simple stores
+                
                 if (instr.OpCode != OpCodes.Stfld)
                 {
-                    throw new UnableToFixPropertyBackingReferenceException(ctor, prop.def, instr.OpCode);
+                    throw new UnableToFixPropertyBackingReferenceException(method, prop.def, instr.OpCode);
                 }
 
-                var m = prop.def.SetMethod;
+                MethodDefinition? setMethod = prop.def.SetMethod;
 
                 //if the property did not have a setter, add a private one for the ctor to use
-                if (m == null)
+                if (setMethod == null)
                 {
                     var voidRef = type.Module.ImportReference(typeof(void));
-                    prop.def.SetMethod = m = new MethodDefinition($"set_{prop.def.Name}",
+                    prop.def.SetMethod = setMethod = new MethodDefinition($"set_{prop.def.Name}",
                         MethodAttributes.SpecialName | MethodAttributes.Private | MethodAttributes.HideBySig,
                         voidRef);
-                    m.Parameters.Add(new ParameterDefinition(prop.def.PropertyType));
-                    type.Methods.Add(m);
+                    setMethod.Parameters.Add(new ParameterDefinition(prop.def.PropertyType));
+                    type.Methods.Add(setMethod);
                     
-                    Instruction[] loadBuffer = NativeDataType.GetArgumentBufferInstructions(null, prop.offsetField);
-                    prop.meta.PropertyDataType.WriteSetter(type, prop.def.SetMethod, loadBuffer, prop.nativePropertyField);
+                    // If this is a property with custom accessors, we need to use the generated property
+                    if (prop.meta.HasCustomAccessors && prop.meta.GeneratedAccessorProperty != null)
+                    {
+                        // Use the generated accessor's set method
+                        setMethod = prop.meta.GeneratedAccessorProperty.SetMethod;
+                    }
+                    else
+                    {
+                        // Standard property handling
+                        Instruction[] loadBuffer = NativeDataType.GetArgumentBufferInstructions(null, prop.offsetField);
+                        prop.meta.PropertyDataType.WriteSetter(type, prop.def.SetMethod, loadBuffer, prop.nativePropertyField);
+                    }
                 }
 
-                var newInstr = Instruction.Create((m.IsReuseSlot && m.IsVirtual) ? OpCodes.Callvirt : OpCodes.Call, m);
+                // Determine which setter to call based on whether we have custom accessors
+                var methodToCall = (prop.meta.HasCustomAccessors && prop.meta.GeneratedAccessorProperty != null) 
+                    ? prop.meta.GeneratedAccessorProperty.SetMethod 
+                    : setMethod;
+
+                var newInstr = Instruction.Create((methodToCall.IsReuseSlot && methodToCall.IsVirtual) ? OpCodes.Callvirt : OpCodes.Call, methodToCall);
                 newInstr.Offset = instr.Offset;
                 alteredInstructions[alteredInstructions.Count - 1] = newInstr;
 
@@ -123,39 +150,52 @@ public static class PropertyProcessor
                 }
 
                 var ldconst = alteredInstructions[^2];
-                
+
                 if (!IsLdconst(ldconst))
                 {
                     throw new UnsupportedPropertyInitializerException(prop.def);
                 }
-                
+
                 CopyLastElements(alteredInstructions, deferredInstructions, 3);
+
+                // we should skip the initialization if the value is null, as it will be set to null by default,
+                // and we don't want to call the setter because in this case it will marshal a null value to the native side
+                // which will cause issues for types like TArray, TMap, etc.
+                if (ldconst.OpCode == OpCodes.Ldnull)
+                {
+                    deferredInstructions.RemoveRange(deferredInstructions.Count - 3, 3);
+                }
             }
 
             //add back the instructions and fix up their offsets
-            ctor.Body.Instructions.Clear();
+            method.Body.Instructions.Clear();
             int offset = 0;
             foreach (var instr in alteredInstructions)
             {
                 int oldOffset = instr.Offset;
                 instr.Offset = offset;
-                ctor.Body.Instructions.Add(instr);
+                method.Body.Instructions.Add(instr);
 
                 //fix up the sequence point offsets too
-                if (ctor.DebugInformation == null || oldOffset == offset)
+                if (method.DebugInformation == null || oldOffset == offset)
                 {
                     continue;
                 }
-                
+
                 //this only uses the offset so doesn't matter that we replaced the instruction
-                var seqPoint = ctor.DebugInformation?.GetSequencePoint(instr);
+                var seqPoint = method.DebugInformation?.GetSequencePoint(instr);
                 if (seqPoint == null)
                 {
                     continue;
                 }
-                
-                ctor.DebugInformation.SequencePoints.Remove(seqPoint);
-                ctor.DebugInformation.SequencePoints.Add(
+
+                if (method.DebugInformation == null)
+                {
+                    continue;
+                }
+
+                method.DebugInformation.SequencePoints.Remove(seqPoint);
+                method.DebugInformation.SequencePoints.Add(
                     new SequencePoint(instr, seqPoint.Document)
                     {
                         StartLine = seqPoint.StartLine,
@@ -166,8 +206,8 @@ public static class PropertyProcessor
             }
         }
     }
-        
-    static string RemovePropertyBackingField(TypeDefinition type, PropertyMetaData prop)
+
+    private static string RemovePropertyBackingField(TypeDefinition type, PropertyMetaData prop)
     {
         string backingFieldName = $"<{prop.Name}>k__BackingField";
 
@@ -200,15 +240,14 @@ public static class PropertyProcessor
             return null;
         }
 
-        var field = new FieldDefinition(prop.Name + "_NativeProperty",
-            FieldAttributes.InitOnly | FieldAttributes.Static | FieldAttributes.Private, intPtrTypeRef);
+        FieldDefinition field = new FieldDefinition(prop.Name + "_NativeProperty", FieldAttributes.InitOnly | FieldAttributes.Static | FieldAttributes.Private, intPtrTypeRef);
         type.Fields.Add(field);
         return field;
     }
 
     public static bool IsLdconst(Instruction ldconst)
     {
-        return ldconst.OpCode.Op1 == 0xff && ldconst.OpCode.Op2 >= 0x15 && ldconst.OpCode.Op2 <= 0x23;
+        return ldconst.OpCode.Op1 == 0xff && ldconst.OpCode.Op2 >= 0x14 && ldconst.OpCode.Op2 <= 0x23;
     }
 
     public static void CopyLastElements(List<Instruction> from, List<Instruction> to, int count)

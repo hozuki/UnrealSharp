@@ -9,6 +9,7 @@
 #include "TypeGenerator/Register/MetaData/CSDefaultComponentMetaData.h"
 #include "TypeGenerator/Register/MetaData/CSObjectMetaData.h"
 #include "UnrealSharpUtilities/UnrealSharpUtils.h"
+#include "Utils/CSClassUtilities.h"
 
 void FCSSimpleConstructionScriptBuilder::BuildSimpleConstructionScript(UClass* Outer, TObjectPtr<USimpleConstructionScript>* SimpleConstructionScript, const TArray<FCSPropertyMetaData>& PropertyMetaDatas)
 {
@@ -39,28 +40,37 @@ void FCSSimpleConstructionScriptBuilder::BuildSimpleConstructionScript(UClass* O
 
 		USCS_Node* Node = CurrentSCS->FindSCSNode(PropertyMetaData.Name);
 	
-		if (!Node)
+		if (!IsValid(Node))
 		{
 			Node = CreateNode(CurrentSCS, Outer, Class, PropertyMetaData.Name);
+
+			if (IsRootNode(ObjectMetaData, Node))
+			{
+				CurrentSCS->AddNode(Node);
+			}
 		}
 		else if (Class != Node->ComponentClass)
 		{
 			UpdateChildren(Outer, Node);
 			UpdateTemplateComponent(Node, Outer, Class, PropertyMetaData.Name);
 		}
-	
-		FName AttachToComponentName = ObjectMetaData->AttachmentComponent;
-		bool HasValidAttachment = AttachToComponentName != "None";
-	
-		Node->AttachToName = HasValidAttachment ? ObjectMetaData->AttachmentSocket : NAME_None;
-
-		if (HasValidAttachment)
+		
+		if (Node->IsRootNode())
 		{
-			FCSAttachmentNode AttachmentNode;
-			AttachmentNode.Node = Node;
-			AttachmentNode.AttachToComponentName = AttachToComponentName;
-			AttachmentNodes.Add(AttachmentNode);
+			if (IsRootNode(ObjectMetaData, Node))
+			{
+				// Node hasn't changed, so we don't need to do anything
+				continue;
+			}
+			
+			CurrentSCS->RemoveNode(Node, false);
 		}
+
+		FCSAttachmentNode AttachmentNode;
+		AttachmentNode.Node = Node;
+		AttachmentNode.AttachToComponentName = ObjectMetaData->AttachmentComponent;
+		AttachmentNodes.Add(AttachmentNode);
+		Node->AttachToName = ObjectMetaData->AttachmentSocket;
 	}
 
 	for (const FCSAttachmentNode& AttachmentNode : AttachmentNodes)
@@ -76,7 +86,8 @@ void FCSSimpleConstructionScriptBuilder::BuildSimpleConstructionScript(UClass* O
 			{
 				if (!ParentNode->ChildNodes.Contains(Node))
 				{
-					ParentNode->AddChildNode(Node, false);
+					bool bAddToAllNodes = !CurrentSCS->GetAllNodes().Contains(Node);
+					ParentNode->AddChildNode(Node, bAddToAllNodes);
 				}
 			}
 			else
@@ -89,7 +100,7 @@ void FCSSimpleConstructionScriptBuilder::BuildSimpleConstructionScript(UClass* O
 		else
 		{
 			// If we can't find a node, it's defined in a native parent class and don't have a node for it.
-			UClass* NativeParent = FCSGeneratedClassBuilder::GetFirstNativeClass(Outer);
+			UClass* NativeParent = FCSClassUtilities::GetFirstNativeClass(Outer);
 			if (FObjectProperty* Property = CastField<FObjectProperty>(NativeParent->FindPropertyByName(AttachToComponentName)))
 			{
 				UActorComponent* Component = Cast<UActorComponent>(Property->GetObjectPropertyValue_InContainer(NativeParent->GetDefaultObject()));
@@ -113,10 +124,13 @@ void FCSSimpleConstructionScriptBuilder::BuildSimpleConstructionScript(UClass* O
 
 				Node->bIsParentComponentNative = true;
 			}
-			else
-			{
-				UE_LOG(LogUnrealSharp, Error, TEXT("Parent component %s not found in class %s"), *AttachToComponentName.ToString(), *Outer->GetName());
-			}
+		}
+
+		if (!IsValid(ParentNode) || ParentNode->GetOuter() != CurrentSCS)
+		{
+			// If we can't find any valid attachment or the component is in a parent class,
+			// we'll add it to the current SCS root set
+			CurrentSCS->AddNode(Node);
 		}
 		
 		for (USCS_Node* NodeItr : CurrentSCS->GetAllNodes())
@@ -138,11 +152,10 @@ USCS_Node* FCSSimpleConstructionScriptBuilder::CreateNode(USimpleConstructionScr
 	USCS_Node* NewNode = NewObject<USCS_Node>(SimpleConstructionScript, MakeUniqueObjectName(SimpleConstructionScript, USCS_Node::StaticClass()));
 	NewNode->SetFlags(RF_Transient);
 	NewNode->SetVariableName(NewComponentVariableName, false);
-	NewNode->VariableGuid = UCSPropertyGenerator::ConstructGUIDFromName(NewComponentVariableName);
+	NewNode->VariableGuid = FCSUnrealSharpUtils::ConstructGUIDFromName(NewComponentVariableName);
 	
 	UpdateTemplateComponent(NewNode, GeneratedClass, NewComponentClass, NewComponentVariableName);
-	
-	SimpleConstructionScript->AddNode(NewNode);
+
 	return NewNode;
 }
 
@@ -212,7 +225,7 @@ bool FCSSimpleConstructionScriptBuilder::TryFindParentNodeAndComponent(FName Par
 
 		USimpleConstructionScript* CurrentSCS;
 #if WITH_EDITOR
-		if (FUnrealSharpUtils::IsStandalonePIE())
+		if (FCSUnrealSharpUtils::IsStandalonePIE())
 		{
 			CurrentSCS = CurrentGeneratedClass->SimpleConstructionScript;
 		}
@@ -224,6 +237,11 @@ bool FCSSimpleConstructionScriptBuilder::TryFindParentNodeAndComponent(FName Par
 #else
 		CurrentSCS = CurrentGeneratedClass->SimpleConstructionScript;
 #endif
+
+		if (!IsValid(CurrentSCS))
+		{
+			continue;
+		}
 		
 		USCS_Node* FoundNode = CurrentSCS->FindSCSNode(ParentComponentName);
 		if (!IsValid(FoundNode))
@@ -233,6 +251,28 @@ bool FCSSimpleConstructionScriptBuilder::TryFindParentNodeAndComponent(FName Par
 
 		OutNode = FoundNode;
 		OutSCS = CurrentSCS;
+		return true;
+	}
+
+	return false;
+}
+
+bool FCSSimpleConstructionScriptBuilder::IsRootNode(const TSharedPtr<FCSDefaultComponentMetaData>& ObjectMetaData, const USCS_Node* Node)
+{
+	if (Node->IsRootNode())
+	{
+		return true;
+	}
+	
+	if (ObjectMetaData->IsRootComponent || !ObjectMetaData->HasValidAttachment())
+	{
+		// Root components and components with no valid attachment are just root nodes.
+		return true;
+	}
+
+	if (!Node->ComponentClass->IsChildOf(USceneComponent::StaticClass()))
+	{
+		// Any component without a transform is a root node.
 		return true;
 	}
 

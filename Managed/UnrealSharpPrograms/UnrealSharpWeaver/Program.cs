@@ -3,6 +3,7 @@ using Mono.Cecil;
 using Mono.Cecil.Pdb;
 using UnrealSharpWeaver.MetaData;
 using UnrealSharpWeaver.TypeProcessors;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver;
 
@@ -10,177 +11,262 @@ public static class Program
 {
     public static WeaverOptions WeaverOptions { get; private set; } = null!;
 
-    public static int Main(string[] args)
+    public static void Weave(WeaverOptions weaverOptions)
     {
-        WeaverOptions = WeaverOptions.ParseArguments(args);
-
-        if (!LoadBindingsAssembly())
+        try
         {
-            return 1;
+            WeaverOptions = weaverOptions;
+            LoadBindingsAssembly();
+            ProcessUserAssemblies();
         }
-        
-        if (!ProcessUserAssemblies())
+        finally
         {
-            return 2;
+            WeaverImporter.Shutdown();
         }
-
-        return 0;
     }
 
-    private static bool LoadBindingsAssembly()
+    public static int Main(string[] args)
+    {
+        try
+        {
+            WeaverOptions = WeaverOptions.ParseArguments(args);
+            LoadBindingsAssembly();
+            ProcessUserAssemblies();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex);
+            return 1;
+        }
+    }
+
+    private static void LoadBindingsAssembly()
     {
         DefaultAssemblyResolver resolver = new DefaultAssemblyResolver();
-        
-        foreach (var assemblyPath in WeaverOptions.AssemblyPaths)
+
+        List<string> searchPaths = new();
+        foreach (string assemblyPath in WeaverOptions.AssemblyPaths)
         {
             string? directory = Path.GetDirectoryName(StripQuotes(assemblyPath));
-            
+
+            if (string.IsNullOrEmpty(directory) || searchPaths.Contains(directory))
+            {
+                continue;
+            }
+
             if (!Directory.Exists(directory))
             {
                 throw new InvalidOperationException("Could not determine directory for assembly path.");
             }
-            
-            resolver.AddSearchDirectory(directory);
-        }
 
-        try
-        {
-            var unrealSharpLibraryAssembly = resolver.Resolve(new AssemblyNameReference(WeaverHelper.UnrealSharpNamespace, new Version(0, 0, 0, 0)));
-            WeaverHelper.Initialize(unrealSharpLibraryAssembly);
-            return true;
-        }
-        catch
-        {
-            Console.Error.WriteLine("Could not resolve the UnrealSharp library assembly.");
+            resolver.AddSearchDirectory(directory);
+            searchPaths.Add(directory);
         }
         
-        return false;
+        WeaverImporter.Instance.AssemblyResolver = resolver;
     }
 
-    private static bool ProcessUserAssemblies()
+    private static void ProcessUserAssemblies()
     {
-        var outputDirInfo = new DirectoryInfo(StripQuotes(WeaverOptions.OutputDirectory));
-        
+        DirectoryInfo outputDirInfo = new DirectoryInfo(StripQuotes(WeaverOptions.OutputDirectory));
+
         if (!outputDirInfo.Exists)
         {
             outputDirInfo.Create();
         }
-        
-        var resolver = GetAssemblyResolver();
-        var userAssemblies = LoadUserAssemblies(resolver);
-        var orderedUserAssemblies = OrderUserAssembliesByReferences(userAssemblies);
-        
+
+        DefaultAssemblyResolver resolver = GetAssemblyResolver();
+        List<AssemblyDefinition> assembliesToProcess = LoadInputAssemblies(resolver);
+        ICollection<AssemblyDefinition> orderedUserAssemblies = OrderInputAssembliesByReferences(assembliesToProcess);
+        WeaverImporter.Instance.AllProjectAssemblies = assembliesToProcess;
+
         WriteUnrealSharpMetadataFile(orderedUserAssemblies, outputDirInfo);
-        return ProcessOrderedUserAssemblies(orderedUserAssemblies, outputDirInfo);
+        ProcessOrderedAssemblies(orderedUserAssemblies, outputDirInfo);
     }
-    
+
     private static void WriteUnrealSharpMetadataFile(ICollection<AssemblyDefinition> orderedAssemblies, DirectoryInfo outputDirectory)
     {
-        var unrealSharpMetadata = new UnrealSharpMetadata
+        UnrealSharpMetadata unrealSharpMetadata = new UnrealSharpMetadata
         {
             AssemblyLoadingOrder = orderedAssemblies
                 .Select(x => Path.GetFileNameWithoutExtension(x.MainModule.FileName)).ToList(),
         };
-        
-        var metaDataContent = JsonSerializer.Serialize(unrealSharpMetadata, new JsonSerializerOptions
+
+        string metaDataContent = JsonSerializer.Serialize(unrealSharpMetadata, new JsonSerializerOptions
         {
             WriteIndented = false,
         });
 
-        var fileName = Path.Combine(outputDirectory.FullName, "UnrealSharp.metadata.json");
+        string fileName = Path.Combine(outputDirectory.FullName, "UnrealSharp.assemblyloadorder.json");
         File.WriteAllText(fileName, metaDataContent);
     }
-    
-    private static bool ProcessOrderedUserAssemblies(ICollection<AssemblyDefinition> assemblies, DirectoryInfo outputDirectory)
+
+    private static void ProcessOrderedAssemblies(ICollection<AssemblyDefinition> assemblies, DirectoryInfo outputDirectory)
     {
-        var noErrors = true;
-        foreach (var assembly in assemblies)
+        Exception? exception = null;
+
+        foreach (AssemblyDefinition assembly in assemblies)
         {
+            if (assembly.Name.Name.EndsWith("Glue"))
+            {
+                continue;
+            }
+
             try
             {
-                var weaverOutputPath = Path.Combine(outputDirectory.FullName, Path.GetFileName(assembly.MainModule.FileName));
-                StartWeavingAssembly(assembly, weaverOutputPath);
-            }
-            catch (WeaverProcessError error)
-            {
-                ErrorEmitter.Error(error.GetType().Name, error.File, error.Line, $"Caught fatal error: {error.Message}");
-                noErrors = false;
+                string outputPath = Path.Combine(outputDirectory.FullName, Path.GetFileName(assembly.MainModule.FileName));
+                StartWeavingAssembly(assembly, outputPath);
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"Exception processing {assembly.MainModule.FileName}: {ex.Message}");
-                Console.Error.WriteLine(ex.StackTrace);
-                noErrors = false;
+                exception = ex;
+                break;
             }
-            WeaverHelper.WeavedAssemblies.Add(assembly);
         }
 
-        return noErrors;
+        foreach (AssemblyDefinition assembly in assemblies)
+        {
+            assembly.Dispose();
+        }
+
+        if (exception != null)
+        {
+            throw new AggregateException("Assembly processing failed", exception);
+        }
     }
 
-    private static ICollection<AssemblyDefinition> OrderUserAssembliesByReferences(ICollection<AssemblyDefinition> assemblies)
+    private static ICollection<AssemblyDefinition> OrderInputAssembliesByReferences(ICollection<AssemblyDefinition> assemblies)
     {
-        var assemblyNames = assemblies.Select(a => a.FullName).ToList();
+        HashSet<string> assemblyNames = new HashSet<string>();
         
-        var noReferenceAssemblies = assemblies
-            .Where(x => !x.MainModule.AssemblyReferences.Any(ar => assemblyNames.Contains(ar.FullName)))
-            .ToList();
-        
-        if (noReferenceAssemblies.Count == assemblies.Count) return assemblies;
-
-        var result = new List<AssemblyDefinition>(assemblies.Count);
-        result.AddRange(noReferenceAssemblies);
-        
-        while (result.Count != assemblies.Count)
+        foreach (AssemblyDefinition assembly in assemblies)
         {
-            var dependentAssemblies = assemblies.Except(result)
-                .Where(x => x.MainModule.AssemblyReferences
-                    .Where(ar => assemblyNames.Contains(ar.FullName))
-                    .All(ar => result.Any(r => r.FullName == ar.FullName)));
+            assemblyNames.Add(assembly.FullName);
+        }
+
+        List<AssemblyDefinition> result = new List<AssemblyDefinition>(assemblies.Count);
+        HashSet<AssemblyDefinition> remaining = new HashSet<AssemblyDefinition>(assemblies);
+
+        // Add assemblies with no references first between the user assemblies.
+        foreach (AssemblyDefinition assembly in assemblies)
+        {
+            bool hasReferenceToUserAssembly = false;
+            foreach (AssemblyNameReference? reference in assembly.MainModule.AssemblyReferences)
+            {
+                if (!assemblyNames.Contains(reference.FullName))
+                {
+                    continue;
+                }
+                
+                hasReferenceToUserAssembly = true;
+                break;
+            }
+
+            if (hasReferenceToUserAssembly)
+            {
+                continue;
+            }
             
-            result.AddRange(dependentAssemblies);
+            result.Add(assembly);
+            remaining.Remove(assembly);
         }
         
+        do
+        {
+            bool added = false;
+
+            foreach (AssemblyDefinition assembly in assemblies)
+            {
+                if (!remaining.Contains(assembly))
+                {
+                    continue;
+                }
+                
+                bool allResolved = true;
+                foreach (AssemblyNameReference? reference in assembly.MainModule.AssemblyReferences)
+                {
+                    if (assemblyNames.Contains(reference.FullName))
+                    {
+                        bool found = false;
+                        foreach (AssemblyDefinition addedAssembly in result)
+                        {
+                            if (addedAssembly.FullName != reference.FullName)
+                            {
+                                continue;
+                            }
+                            
+                            found = true;
+                            break;
+                        }
+
+                        if (found)
+                        {
+                            continue;
+                        }
+                        
+                        allResolved = false;
+                        break;
+                    }
+                }
+
+                if (!allResolved)
+                {
+                    continue;
+                }
+                
+                result.Add(assembly);
+                remaining.Remove(assembly);
+                added = true;
+            }
+            
+            if (added || remaining.Count <= 0)
+            {
+                continue;
+            }
+            
+            foreach (AssemblyDefinition asm in remaining)
+            {
+                result.Add(asm);
+            }
+            
+            break;
+
+        } while (remaining.Count > 0);
+
         return result;
     }
 
     private static DefaultAssemblyResolver GetAssemblyResolver()
     {
-        var resolver = new DefaultAssemblyResolver();
-
-        foreach (var assemblyPath in WeaverOptions.AssemblyPaths.Select(StripQuotes))
-        {
-            var assemblyDirectory = Path.GetDirectoryName(assemblyPath)!;
-            resolver.AddSearchDirectory(assemblyDirectory);
-        }
-
-        return resolver;
+        return WeaverImporter.Instance.AssemblyResolver;
     }
 
-    private static List<AssemblyDefinition> LoadUserAssemblies(IAssemblyResolver resolver)
+    private static List<AssemblyDefinition> LoadInputAssemblies(IAssemblyResolver resolver)
     {
-        var readerParams = new ReaderParameters
+        ReaderParameters readerParams = new ReaderParameters
         {
             AssemblyResolver = resolver,
             ReadSymbols = true,
             SymbolReaderProvider = new PdbReaderProvider(),
         };
-        
-        var result = new List<AssemblyDefinition>();
-        
+
+        List<AssemblyDefinition> result = new List<AssemblyDefinition>();
+
         foreach (var assemblyPath in WeaverOptions.AssemblyPaths.Select(StripQuotes))
         {
             if (!File.Exists(assemblyPath))
             {
                 throw new FileNotFoundException($"Could not find assembly at: {assemblyPath}");
             }
-            
-            result.Add(AssemblyDefinition.ReadAssembly(assemblyPath, readerParams));
+
+            AssemblyDefinition assembly = AssemblyDefinition.ReadAssembly(assemblyPath, readerParams);
+            result.Add(assembly);
         }
 
         return result;
     }
-    
+
     private static string StripQuotes(string value)
     {
         if (value.StartsWith('\"') && value.EndsWith('\"'))
@@ -190,18 +276,18 @@ public static class Program
 
         return value;
     }
-    
+
     static void StartWeavingAssembly(AssemblyDefinition assembly, string assemblyOutputPath)
     {
         void CleanOldFilesAndMoveExistingFiles()
         {
             var pdbOutputFile = new FileInfo(Path.ChangeExtension(assemblyOutputPath, ".pdb"));
-            
+
             if (!pdbOutputFile.Exists)
             {
                 return;
             }
-            
+
             var tmpDirectory = Path.Join(Path.GetTempPath(), assembly.Name.Name);
             if (Path.GetPathRoot(tmpDirectory) != Path.GetPathRoot(pdbOutputFile.FullName)) //if the temp directory is on a different drive, move will not work as desired if file is locked since it does a copy for drive boundaries
             {
@@ -227,40 +313,29 @@ public static class Program
                 //no action needed
             }
 
-            //move the file to an temp folder to prevent write locks in case a debugger is attached to UE which locks the pdb for writes (common strategy). 
+            //move the file to an temp folder to prevent write locks in case a debugger is attached to UE which locks the pdb for writes (common strategy).
             var tmpDestFileName = Path.Join(tmpDirectory, Path.GetFileName(Path.ChangeExtension(Path.GetTempFileName(), ".pdb")));
             File.Move(pdbOutputFile.FullName, tmpDestFileName);
         }
 
-        var cleanupTask = Task.Run(CleanOldFilesAndMoveExistingFiles);
-        var assemblyMetaData = new ApiMetaData
-                               {
-                                   AssemblyName = assembly.Name.Name,
-                               };
-        
-        WeaverHelper.ImportCommonTypes(assembly);
-        StartProcessingAssembly(assembly, ref assemblyMetaData);
-        
+        Task cleanupTask = Task.Run(CleanOldFilesAndMoveExistingFiles);
+        WeaverImporter.Instance.ImportCommonTypes(assembly);
+
+        ApiMetaData assemblyMetaData = new ApiMetaData(assembly.Name.Name);
+        StartProcessingAssembly(assembly, assemblyMetaData);
+
         string sourcePath = Path.GetDirectoryName(assembly.MainModule.FileName)!;
         CopyAssemblyDependencies(assemblyOutputPath, sourcePath);
 
-        try
+        Task.WaitAll(cleanupTask);
+        assembly.Write(assemblyOutputPath, new WriterParameters
         {
-            Task.WaitAll(cleanupTask);
-            assembly.Write(assemblyOutputPath, new WriterParameters
-            {
-                SymbolWriterProvider = new PdbWriterProvider(),
-            });
-        }
-        catch (Exception ex)
-        {
-            ErrorEmitter.Error("WeaverError", assembly.MainModule.FileName, 0, "Failed to write assembly: " + ex.Message);
-            throw;
-        }
-        
+            SymbolWriterProvider = new PdbWriterProvider(),
+        });
+
         WriteAssemblyMetaDataFile(assemblyMetaData, assemblyOutputPath);
     }
-    
+
     private static void WriteAssemblyMetaDataFile(ApiMetaData metadata, string outputPath)
     {
         string metaDataContent = JsonSerializer.Serialize(metadata, new JsonSerializerOptions
@@ -272,7 +347,7 @@ public static class Program
         File.WriteAllText(metadataFilePath, metaDataContent);
     }
 
-    private static void StartProcessingAssembly(AssemblyDefinition userAssembly, ref ApiMetaData metadata)
+    private static void StartProcessingAssembly(AssemblyDefinition userAssembly, ApiMetaData metadata)
     {
         try
         {
@@ -282,32 +357,32 @@ public static class Program
             List<TypeDefinition> interfaces = [];
             List<TypeDefinition> multicastDelegates = [];
             List<TypeDefinition> delegates = [];
-            
+
             try
             {
                 void RegisterType(List<TypeDefinition> typeDefinitions, TypeDefinition typeDefinition)
                 {
                     typeDefinitions.Add(typeDefinition);
-                    WeaverHelper.AddGeneratedTypeAttribute(typeDefinition);
+                    typeDefinition.AddGeneratedTypeAttribute();
                 }
-                
-                foreach (var module in userAssembly.Modules)
+
+                foreach (ModuleDefinition? module in userAssembly.Modules)
                 {
-                    foreach (var type in module.Types)
+                    foreach (TypeDefinition? type in module.Types)
                     {
-                        if (WeaverHelper.IsUClass(type))
+                        if (type.IsUClass())
                         {
                             RegisterType(classes, type);
                         }
-                        else if (WeaverHelper.IsUEnum(type))
+                        else if (type.IsUEnum())
                         {
                             RegisterType(enums, type);
                         }
-                        else if (WeaverHelper.IsUStruct(type))
+                        else if (type.IsUStruct())
                         {
                             RegisterType(structs, type);
                         }
-                        else if (WeaverHelper.IsUInterface(type))
+                        else if (type.IsUInterface())
                         {
                             RegisterType(interfaces, type);
                         }
@@ -327,13 +402,12 @@ public static class Program
                 Console.Error.WriteLine($"Error enumerating types: {ex.Message}");
                 throw;
             }
-            
+
             UnrealEnumProcessor.ProcessEnums(enums, metadata);
             UnrealInterfaceProcessor.ProcessInterfaces(interfaces, metadata);
             UnrealStructProcessor.ProcessStructs(structs, metadata, userAssembly);
-            UnrealDelegateProcessor.ProcessMulticastDelegates(multicastDelegates);
-            UnrealDelegateProcessor.ProcessSingleDelegates(delegates, userAssembly);
             UnrealClassProcessor.ProcessClasses(classes, metadata);
+            UnrealDelegateProcessor.ProcessDelegates(delegates, multicastDelegates, userAssembly, metadata.DelegateMetaData);
         }
         catch (Exception ex)
         {

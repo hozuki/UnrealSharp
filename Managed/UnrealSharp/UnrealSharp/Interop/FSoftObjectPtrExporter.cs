@@ -1,3 +1,6 @@
+using UnrealSharp.Binds;
+using UnrealSharp.EnhancedInput;
+
 namespace UnrealSharp.Interop;
 
 [NativeCallbacks]

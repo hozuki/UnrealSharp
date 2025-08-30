@@ -1,25 +1,23 @@
 ﻿#pragma once
 
 #include "CoreMinimal.h"
+#include "CSManagedTypeInterface.h"
+#include "ManagedReferencesCollection.h"
 #include "Engine/UserDefinedEnum.h"
 #include "CSEnum.generated.h"
 
-struct FCSharpEnumInfo;
-
-UCLASS()
-class UCSEnum : public UUserDefinedEnum
+UCLASS(MinimalAPI)
+class UCSEnum : public UUserDefinedEnum, public ICSManagedTypeInterface
 {
 	GENERATED_BODY()
-
 public:
 	
 	// UEnum interface
 	virtual FString GenerateFullEnumName(const TCHAR* InEnumName) const override;
 	// End of UEnum interface
 
-	void SetEnumInfo(const TSharedPtr<FCSharpEnumInfo>& InEnumInfo);
-	UNREALSHARPCORE_API TSharedPtr<FCSharpEnumInfo> GetEnumInfo() const { return EnumInfo; }
-
-private:
-	TSharedPtr<FCSharpEnumInfo> EnumInfo;
+#if WITH_EDITORONLY_DATA
+	UPROPERTY(Transient)
+	FCSManagedReferencesCollection ManagedReferences;
+#endif
 };

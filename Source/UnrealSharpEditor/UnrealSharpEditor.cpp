@@ -2,35 +2,40 @@
 #include "AssetToolsModule.h"
 #include "BlueprintCompilationManager.h"
 #include "BlueprintEditorLibrary.h"
-#include "CSCommands.h"
-#include "CSScriptBuilder.h"
+#include "CSUnrealSharpEditorCommands.h"
 #include "DirectoryWatcherModule.h"
 #include "CSStyle.h"
 #include "CSUnrealSharpEditorSettings.h"
 #include "DesktopPlatformModule.h"
-#include "GameplayTagsModule.h"
-#include "GameplayTagsSettings.h"
 #include "IDirectoryWatcher.h"
+#include "IPluginBrowser.h"
 #include "ISettingsModule.h"
 #include "LevelEditor.h"
 #include "SourceCodeNavigation.h"
 #include "SubobjectDataSubsystem.h"
+#include "UnrealSharpRuntimeGlue.h"
 #include "AssetActions/CSAssetTypeAction_CSBlueprint.h"
 #include "Engine/AssetManager.h"
-#include "Engine/AssetManagerSettings.h"
 #include "Engine/InheritableComponentHandler.h"
+#include "Features/IPluginsEditorFeature.h"
 #include "UnrealSharpCore/CSManager.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "Interfaces/IMainFrameModule.h"
+#include "Interfaces/IPluginManager.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/DebuggerCommands.h"
 #include "Logging/StructuredLog.h"
 #include "Misc/ScopedSlowTask.h"
+#include "Plugins/CSPluginTemplateDescription.h"
 #include "Slate/CSNewProjectWizard.h"
 #include "TypeGenerator/Register/CSGeneratedClassBuilder.h"
 #include "UnrealSharpProcHelper/CSProcHelper.h"
 #include "Widgets/Notifications/SNotificationList.h"
 #include "TypeGenerator/CSClass.h"
+#include "TypeGenerator/CSEnum.h"
+#include "TypeGenerator/CSScriptStruct.h"
+#include "UnrealSharpUtilities/UnrealSharpUtils.h"
+#include "Utils/CSClassUtilities.h"
 
 #define LOCTEXT_NAMESPACE "FUnrealSharpEditorModule"
 
@@ -46,35 +51,24 @@ void FUnrealSharpEditorModule::StartupModule()
 	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
 	AssetTools.RegisterAssetTypeActions(MakeShared<FCSAssetTypeAction_CSBlueprint>());
 
-	FString FullScriptPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / "Script");
-	if (!FPaths::DirectoryExists(FullScriptPath))
+	TArray<FString> ProjectPaths;
+	FCSProcHelper::GetAllProjectPaths(ProjectPaths);
+
+	for (const FString& ProjectPath : ProjectPaths)
 	{
-		FPlatformFileManager::Get().GetPlatformFile().CreateDirectory(*FullScriptPath);
+		FString Path = FPaths::GetPath(ProjectPath);
+		AddDirectoryToWatch(Path);
 	}
 
-	FDirectoryWatcherModule& DirectoryWatcherModule = FModuleManager::LoadModuleChecked<FDirectoryWatcherModule>("DirectoryWatcher");
-	IDirectoryWatcher* DirectoryWatcher = DirectoryWatcherModule.Get();
-	FDelegateHandle Handle;
-	
-	//Bind to directory watcher to look for changes in C# code.
-	DirectoryWatcher->RegisterDirectoryChangedCallback_Handle(
-		FullScriptPath,
-		IDirectoryWatcher::FDirectoryChanged::CreateRaw(this, &FUnrealSharpEditorModule::OnCSharpCodeModified),
-		Handle);
-	
-	Manager = &UCSManager::Get();
+	Manager = &UCSManager::GetOrCreate();
 	Manager->OnNewStructEvent().AddRaw(this, &FUnrealSharpEditorModule::OnStructRebuilt);
 	Manager->OnNewClassEvent().AddRaw(this, &FUnrealSharpEditorModule::OnClassRebuilt);
-	Manager->OnNewInterfaceEvent().AddRaw(this, &FUnrealSharpEditorModule::OnClassRebuilt);
 	Manager->OnNewEnumEvent().AddRaw(this, &FUnrealSharpEditorModule::OnEnumRebuilt);
 
-	FEditorDelegates::EndPIE.AddRaw(this, &FUnrealSharpEditorModule::OnPIEEnded);
+	FEditorDelegates::ShutdownPIE.AddRaw(this, &FUnrealSharpEditorModule::OnPIEShutdown);
 
 	TickDelegate = FTickerDelegate::CreateRaw(this, &FUnrealSharpEditorModule::Tick);
 	TickDelegateHandle = FTSTicker::GetCoreTicker().AddTicker(TickDelegate);
-
-	TArray<FString> ProjectPaths;
-	FCSProcHelper::GetAllProjectPaths(ProjectPaths);
 
 	if (ProjectPaths.IsEmpty())
 	{
@@ -84,15 +78,25 @@ void FUnrealSharpEditorModule::StartupModule()
 		});
 	}
 
+	// Make managed types not available for edit in the editor
+	{
+		FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools"));
+		IAssetTools& AssetToolsRef = AssetToolsModule.Get();
+
+		Manager->ForEachManagedPackage([&AssetToolsRef](const UPackage* Package)
+		{
+			AssetToolsRef.GetWritableFolderPermissionList()->AddDenyListItem(Package->GetFName(), Package->GetFName());
+		});
+	}
+
 	FCSStyle::Initialize();
 
 	RegisterCommands();
 	RegisterMenu();
-	RegisterGameplayTags();
-	RegisterAssetTypes();
-	RegisterCollisionProfile();
-	
-	UCSManager::Get().LoadPluginAssemblyByName("UnrealSharp.Editor.dll", false);
+    RegisterPluginTemplates();
+
+	UCSManager& CSharpManager = UCSManager::Get();
+	CSharpManager.LoadPluginAssemblyByName(TEXT("UnrealSharp.Editor"));
 }
 
 void FUnrealSharpEditorModule::ShutdownModule()
@@ -100,6 +104,7 @@ void FUnrealSharpEditorModule::ShutdownModule()
 	FTSTicker::GetCoreTicker().RemoveTicker(TickDelegateHandle);
 	UToolMenus::UnRegisterStartupCallback(this);
 	UToolMenus::UnregisterOwner(this);
+    UnregisterPluginTemplates();
 }
 
 void FUnrealSharpEditorModule::OnCSharpCodeModified(const TArray<FFileChangeData>& ChangedFiles)
@@ -109,45 +114,46 @@ void FUnrealSharpEditorModule::OnCSharpCodeModified(const TArray<FFileChangeData
 		return;
 	}
 
-	if (FPlayWorldCommandCallbacks::IsInPIE())
+	const UCSUnrealSharpEditorSettings* Settings = GetDefault<UCSUnrealSharpEditorSettings>();
+
+	if (FPlayWorldCommandCallbacks::IsInPIE() && Settings->AutomaticHotReloading == OnScriptSave)
 	{
 		bHasQueuedHotReload = true;
 		return;
 	}
-	
-	const UCSUnrealSharpEditorSettings* Settings = GetDefault<UCSUnrealSharpEditorSettings>();
 
 	for (const FFileChangeData& ChangedFile : ChangedFiles)
 	{
 		FString NormalizedFileName = ChangedFile.Filename;
 		FPaths::NormalizeFilename(NormalizedFileName);
-		
+
 		// Skip ProjectGlue files
-		if (NormalizedFileName.Contains(TEXT("ProjectGlue")))
+		if (NormalizedFileName.Contains("Glue"))
 		{
 			continue;
 		}
-		
+
 		// Skip generated files in bin and obj folders
 		if (NormalizedFileName.Contains(TEXT("/obj/")))
 		{
 			continue;
 		}
 
-		if (Settings->AutomaticHotReloading == OnModuleChange && NormalizedFileName.EndsWith(".dll") && NormalizedFileName.Contains(TEXT("/bin/")))
+		if (Settings->AutomaticHotReloading == OnModuleChange && NormalizedFileName.EndsWith(".dll") &&
+			NormalizedFileName.Contains(TEXT("/bin/")))
 		{
 			// A module changed, initiate the reload and return
 			StartHotReload(false);
 			return;
 		}
-		
+
 		// Check if the file is a .cs file and not in the bin directory
 		FString Extension = FPaths::GetExtension(NormalizedFileName);
 		if (Extension != "cs" || NormalizedFileName.Contains(TEXT("/bin/")))
 		{
 			continue;
 		}
-		
+
 		// Return on the first .cs file we encounter so we can reload.
 		if (Settings->AutomaticHotReloading != OnScriptSave)
 		{
@@ -157,12 +163,12 @@ void FUnrealSharpEditorModule::OnCSharpCodeModified(const TArray<FFileChangeData
 		{
 			StartHotReload(true);
 		}
-		
+
 		return;
 	}
 }
 
-void FUnrealSharpEditorModule::StartHotReload(bool bRebuild)
+void FUnrealSharpEditorModule::StartHotReload(bool bRebuild, bool bPromptPlayerWithNewProject)
 {
 	if (HotReloadStatus == FailedToUnload)
 	{
@@ -171,55 +177,63 @@ void FUnrealSharpEditorModule::StartHotReload(bool bRebuild)
 		UE_LOGFMT(LogUnrealSharpEditor, Error, "Hot reload is disabled until the editor is restarted.");
 		return;
 	}
-	
-	TArray<FString> ProjectPaths;
-	FCSProcHelper::GetAllProjectPaths(ProjectPaths);
-	
-	if (ProjectPaths.IsEmpty())
+
+	TArray<FString> AllProjects;
+	FCSProcHelper::GetAllProjectPaths(AllProjects);
+
+	if (AllProjects.IsEmpty())
 	{
-		SuggestProjectSetup();
+		if (bPromptPlayerWithNewProject)
+		{
+			SuggestProjectSetup();
+		}
+
 		return;
 	}
 
 	HotReloadStatus = Active;
 	double StartTime = FPlatformTime::Seconds();
-	
+
 	FScopedSlowTask Progress(3, LOCTEXT("HotReload", "Reloading C#..."));
 	Progress.MakeDialog();
 
-	if (bRebuild)
+	FString SolutionPath = FCSProcHelper::GetPathToSolution();
+	FString OutputPath = FCSProcHelper::GetUserAssemblyDirectory();
+
+	const UCSUnrealSharpEditorSettings* Settings = GetDefault<UCSUnrealSharpEditorSettings>();
+	FString BuildConfiguration = Settings->GetBuildConfigurationString();
+	ECSLoggerVerbosity LogVerbosity = Settings->LogVerbosity;
+
+	FString ExceptionMessage;
+	if (!ManagedUnrealSharpEditorCallbacks.Build(*SolutionPath, *OutputPath, *BuildConfiguration, LogVerbosity, &ExceptionMessage, bRebuild))
 	{
-		Progress.EnterProgressFrame(1, LOCTEXT("HotReload", "Building C#..."));
-		if(!FCSProcHelper::InvokeUnrealSharpBuildTool(BUILD_ACTION_BUILD_WEAVE))
-		{
-			HotReloadStatus = Inactive;
-			bHotReloadFailed = true;
-			return;
-		}
+	 	HotReloadStatus = Inactive;
+		bHotReloadFailed = true;
+	 	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(ExceptionMessage), FText::FromString(TEXT("Building C# Project Failed")));
+		return;
 	}
-	else
-	{
-		Progress.EnterProgressFrame(1, LOCTEXT("HotReload", "Weaving C#..."));
-		if(!FCSProcHelper::InvokeUnrealSharpBuildTool(BUILD_ACTION_WEAVE))
-		{
-			HotReloadStatus = Inactive;
-			bHotReloadFailed = true;
-			return;
-		}
-	}
-	
+
 	UCSManager& CSharpManager = UCSManager::Get();
 	bool bUnloadFailed = false;
 
-	for (const FString& ProjectPath : ProjectPaths)
+	TArray<FString> ProjectsByLoadOrder;
+	FCSProcHelper::GetProjectNamesByLoadOrder(ProjectsByLoadOrder, true);
+	
+	// Unload all assemblies in reverse order to prevent unloading an assembly that is still being referenced.
+	// For instance, most assemblies depend on ProjectGlue, so it must be unloaded last.
+	// Good info: https://learn.microsoft.com/en-us/dotnet/standard/assembly/unloadability
+	// Note: An assembly is only referenced if any of its types are referenced in code.
+	// Otherwise optimized out, so ProjectGlue can be unloaded first if it's not used.
+	for (int32 i = ProjectsByLoadOrder.Num() - 1; i >= 0; --i)
 	{
-		FString ProjectName = FPaths::GetBaseFilename(ProjectPath);
-		TSharedPtr<FCSAssembly> Assembly = CSharpManager.FindAssembly(*ProjectName);
+		const FString& ProjectName = ProjectsByLoadOrder[i];
+		UCSAssembly* Assembly = CSharpManager.FindAssembly(*ProjectName);
 
-		if (Assembly.IsValid() && !Assembly->UnloadAssembly())
+		if (IsValid(Assembly) && !Assembly->UnloadAssembly())
 		{
-			UE_LOG(LogTemp, Error, TEXT("Failed to unload assembly: %s"), *ProjectName);
+			UE_LOGFMT(LogUnrealSharpEditor, Error, "Failed to unload assembly: {0}", *ProjectName);
 			bUnloadFailed = true;
+			break;
 		}
 	}
 
@@ -228,19 +242,20 @@ void FUnrealSharpEditorModule::StartHotReload(bool bRebuild)
 		HotReloadStatus = FailedToUnload;
 		bHotReloadFailed = true;
 
-		FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("HotReloadFailure", 
-			"One or more assemblies failed to unload. Hot reload will be disabled until the editor restarts.\n\n"
-			"Possible causes: Strong GC handles, running threads, etc."));
+		FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("HotReloadFailure",
+		                                              "One or more assemblies failed to unload. Hot reload will be disabled until the editor restarts.\n\n"
+		                                              "Possible causes: Strong GC handles, running threads, etc."),
+		                     FText::FromString(TEXT("Hot Reload Failed")));
 
 		return;
 	}
-	
-	for (const FString& ProjectPath : ProjectPaths)
-	{
-		FString ProjectName = FPaths::GetBaseFilename(ProjectPath);
-		TSharedPtr<FCSAssembly> Assembly = CSharpManager.FindAssembly(*ProjectName);
 
-		if (Assembly.IsValid())
+	// Load all assemblies again in the correct order.
+	for (const FString& ProjectName : ProjectsByLoadOrder)
+	{
+		UCSAssembly* Assembly = CSharpManager.FindAssembly(*ProjectName);
+
+		if (IsValid(Assembly))
 		{
 			Assembly->LoadAssembly();
 		}
@@ -256,8 +271,13 @@ void FUnrealSharpEditorModule::StartHotReload(bool bRebuild)
 
 	HotReloadStatus = Inactive;
 	bHotReloadFailed = false;
-	
+
 	UE_LOG(LogUnrealSharpEditor, Log, TEXT("Hot reload took %.2f seconds to execute"), FPlatformTime::Seconds() - StartTime);
+}
+
+void FUnrealSharpEditorModule::InitializeUnrealSharpEditorCallbacks(FCSManagedUnrealSharpEditorCallbacks Callbacks)
+{
+	ManagedUnrealSharpEditorCallbacks = Callbacks;
 }
 
 void FUnrealSharpEditorModule::OnCreateNewProject()
@@ -295,9 +315,79 @@ void FUnrealSharpEditorModule::OnPackageProject()
 	PackageProject();
 }
 
+void FUnrealSharpEditorModule::OnMergeManagedSlnAndNativeSln()
+{
+	static FString NativeSolutionPath = FPaths::ProjectDir() / FApp::GetProjectName() + ".sln";
+	static FString ManagedSolutionPath = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetPathToSolution());
+
+	if (!FPaths::FileExists(NativeSolutionPath))
+	{
+		FString DialogText = FString::Printf(TEXT("Failed to load native solution %s"), *NativeSolutionPath);
+		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(DialogText));
+		return;
+	}
+
+	if (!FPaths::FileExists(ManagedSolutionPath))
+	{
+		FString DialogText = FString::Printf(TEXT("Failed to load managed solution %s"), *ManagedSolutionPath);
+		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(DialogText));
+		return;
+	}
+
+	TArray<FString> NativeSlnFileLines;
+	FFileHelper::LoadFileToStringArray(NativeSlnFileLines, *NativeSolutionPath);
+
+	int32 LastEndProjectIdx = 0;
+
+	for (int32 idx = 0; idx < NativeSlnFileLines.Num(); ++idx)
+	{
+		FString Line = NativeSlnFileLines[idx];
+		Line.ReplaceInline(TEXT("\n"), TEXT(""));
+		if (Line == TEXT("EndProject"))
+		{
+			LastEndProjectIdx = idx;
+		}
+	}
+
+	TArray<FString> ManagedSlnFileLines;
+	FFileHelper::LoadFileToStringArray(ManagedSlnFileLines, *ManagedSolutionPath);
+
+	TArray<FString> ManagedProjectLines;
+
+	for (int32 idx = 0; idx < ManagedSlnFileLines.Num(); ++idx)
+	{
+		FString Line = ManagedSlnFileLines[idx];
+		Line.ReplaceInline(TEXT("\n"), TEXT(""));
+		if (Line.StartsWith(TEXT("Project(\"{")) || Line.StartsWith(TEXT("EndProject")))
+		{
+			ManagedProjectLines.Add(Line);
+		}
+	}
+
+	for (int32 idx = 0; idx < ManagedProjectLines.Num(); ++idx)
+	{
+		FString Line = ManagedProjectLines[idx];
+		if (Line.StartsWith(TEXT("Project(\"{")) && Line.Contains(TEXT(".csproj")))
+		{
+			TArray<FString> ProjectStrParts;
+			Line.ParseIntoArray(ProjectStrParts, TEXT(", "));
+			if(ProjectStrParts.Num() == 3 && ProjectStrParts[1].Contains(TEXT(".csproj")))
+			{
+				ProjectStrParts[1] = FString("\"Script\\") + ProjectStrParts[1].Mid(1);
+				Line = FString::Join(ProjectStrParts, TEXT(", "));
+			}
+		}
+		NativeSlnFileLines.Insert(Line, LastEndProjectIdx + 1 + idx);
+	}
+
+	FString MixedSlnPath = NativeSolutionPath.LeftChop(4) + FString(".Mixed.sln");
+	FFileHelper::SaveStringArrayToFile(NativeSlnFileLines, *MixedSlnPath);
+}
+
 void FUnrealSharpEditorModule::OnOpenSettings()
 {
-	FModuleManager::LoadModuleChecked<ISettingsModule>("Settings").ShowViewer("Editor", "General", "CSUnrealSharpEditorSettings");
+	FModuleManager::LoadModuleChecked<ISettingsModule>("Settings").ShowViewer(
+		"Editor", "General", "CSUnrealSharpEditorSettings");
 }
 
 void FUnrealSharpEditorModule::OnOpenDocumentation()
@@ -310,11 +400,19 @@ void FUnrealSharpEditorModule::OnReportBug()
 	FPlatformProcess::LaunchURL(TEXT("https://github.com/UnrealSharp/UnrealSharp/issues"), nullptr, nullptr);
 }
 
+void FUnrealSharpEditorModule::OnRefreshRuntimeGlue()
+{
+	FUnrealSharpRuntimeGlueModule& RuntimeGlueModule = FModuleManager::LoadModuleChecked<FUnrealSharpRuntimeGlueModule>(
+		"UnrealSharpRuntimeGlue");
+	RuntimeGlueModule.ForceRefreshRuntimeGlue();
+}
+
 void FUnrealSharpEditorModule::RepairComponents()
 {
-	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(AssetRegistryConstants::ModuleName);
+	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(
+		AssetRegistryConstants::ModuleName);
 	AssetRegistryModule.Get().SearchAllAssets(/*bSynchronousSearch =*/true);
-	
+
 	TArray<FAssetData> OutAssetData;
 	AssetRegistryModule.Get().GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), OutAssetData, true);
 
@@ -322,7 +420,7 @@ void FUnrealSharpEditorModule::RepairComponents()
 	Progress.MakeDialog();
 
 	USubobjectDataSubsystem* SubobjectDataSubsystem = GEngine->GetEngineSubsystem<USubobjectDataSubsystem>();
-	
+
 	for (FAssetData const& Asset : OutAssetData)
 	{
 		const FString AssetPath = Asset.GetObjectPathString();
@@ -331,10 +429,11 @@ void FUnrealSharpEditorModule::RepairComponents()
 		{
 			continue;
 		}
-		
-		UBlueprint* LoadedBlueprint = Cast<UBlueprint>(StaticLoadObject(Asset.GetClass(), nullptr, *AssetPath,nullptr));
+
+		UBlueprint* LoadedBlueprint = Cast<
+			UBlueprint>(StaticLoadObject(Asset.GetClass(), nullptr, *AssetPath, nullptr));
 		UClass* GeneratedClass = LoadedBlueprint->GeneratedClass;
-		UCSClass* ManagedClass = FCSGeneratedClassBuilder::GetFirstManagedClass(GeneratedClass);
+		UCSClass* ManagedClass = FCSClassUtilities::GetFirstManagedClass(GeneratedClass);
 
 		if (!ManagedClass)
 		{
@@ -352,7 +451,8 @@ void FUnrealSharpEditorModule::RepairComponents()
 		TArray<FSubobjectDataHandle> SubobjectData;
 		SubobjectDataSubsystem->K2_GatherSubobjectDataForBlueprint(LoadedBlueprint, SubobjectData);
 
-		UInheritableComponentHandler* InheritableComponentHandler = LoadedBlueprint->GetInheritableComponentHandler(false);
+		UInheritableComponentHandler* InheritableComponentHandler = LoadedBlueprint->
+			GetInheritableComponentHandler(false);
 
 		if (!InheritableComponentHandler)
 		{
@@ -361,44 +461,47 @@ void FUnrealSharpEditorModule::RepairComponents()
 
 		TArray<UObject*> Subobjects;
 		ActorCDO->GetDefaultSubobjects(Subobjects);
-		
+
 		TArray<UObject*> MatchingInstances;
-		GetObjectsOfClass(LoadedBlueprint->GeneratedClass, MatchingInstances, true, RF_ClassDefaultObject, EInternalObjectFlags::Garbage);
-		
-		for (TFieldIterator<FObjectProperty> PropertyIt(ManagedClass, EFieldIteratorFlags::IncludeSuper); PropertyIt; ++PropertyIt)
+		GetObjectsOfClass(LoadedBlueprint->GeneratedClass, MatchingInstances, true, RF_ClassDefaultObject,
+		                  EInternalObjectFlags::Garbage);
+
+		for (TFieldIterator<FObjectProperty> PropertyIt(ManagedClass, EFieldIteratorFlags::IncludeSuper); PropertyIt; ++
+		     PropertyIt)
 		{
 			FObjectProperty* Property = *PropertyIt;
 
-			if (!FCSGeneratedClassBuilder::IsManagedType(Property->GetOwnerClass()))
+			if (!FCSClassUtilities::IsManagedClass(Property->GetOwnerClass()))
 			{
 				break;
 			}
-				
-			UActorComponent* OldComponentArchetype = Cast<UActorComponent>(Property->GetObjectPropertyValue_InContainer(ActorCDO));
+
+			UActorComponent* OldComponentArchetype = Cast<UActorComponent>(
+				Property->GetObjectPropertyValue_InContainer(ActorCDO));
 
 			if (!OldComponentArchetype || !Subobjects.Contains(OldComponentArchetype))
 			{
 				continue;
 			}
-				
+
 			Property->SetObjectPropertyValue_InContainer(ActorCDO, nullptr);
-			
+
 			FComponentKey ComponentKey = InheritableComponentHandler->FindKey(OldComponentArchetype->GetFName());
-				
+
 			if (!ComponentKey.IsValid())
 			{
 				continue;
 			}
-			
+
 			UActorComponent* NewArchetype = InheritableComponentHandler->GetOverridenComponentTemplate(ComponentKey);
 			CopyProperties(OldComponentArchetype, NewArchetype);
 			FBlueprintEditorUtils::MarkBlueprintAsModified(LoadedBlueprint, Property);
-			
+
 			for (UObject* Instance : MatchingInstances)
 			{
 				AActor* ActorInstance = static_cast<AActor*>(Instance);
 				TArray<TObjectPtr<UActorComponent>>& Components = ActorInstance->BlueprintCreatedComponents;
-				
+
 				for (TObjectPtr<UActorComponent>& Component : Components)
 				{
 					if (Component->GetName() == OldComponentArchetype->GetName())
@@ -423,7 +526,7 @@ void FUnrealSharpEditorModule::CopyProperties(UActorComponent* Source, UActorCom
 		UE_LOG(LogUnrealSharpEditor, Error, TEXT("Source and Target classes are not the same."));
 		return;
 	}
-	
+
 	for (TFieldIterator<FProperty> PropertyIt(SourceClass, EFieldIteratorFlags::IncludeSuper); PropertyIt; ++PropertyIt)
 	{
 		FProperty* Property = *PropertyIt;
@@ -439,18 +542,6 @@ void FUnrealSharpEditorModule::CopyProperties(UActorComponent* Source, UActorCom
 	}
 
 	Target->PostLoad();
-}
-
-
-void FUnrealSharpEditorModule::OnRefreshRuntimeGlue() const
-{
-	ProcessAssetIds();
-	ProcessGameplayTags();
-	ProcessAssetTypes();
-	ProcessTraceTypeQuery();
-
-	// Let external modules act on the runtime glue refresh, if they want to.
-	OnRefreshRuntimeGlueDelegate.Broadcast();
 }
 
 void FUnrealSharpEditorModule::OnRepairComponents()
@@ -475,33 +566,38 @@ void FUnrealSharpEditorModule::PackageProject()
 	FString ExecutablePath = ArchiveDirectory / FApp::GetProjectName() + ".exe";
 	if (!FPaths::FileExists(ExecutablePath))
 	{
-		FString DialogText = FString::Printf(TEXT("The executable for project '%s' could not be found in the directory: %s. Please select the root directory where you packaged your game."), FApp::GetProjectName(), *ArchiveDirectory);
+		FString DialogText = FString::Printf(
+			TEXT(
+				"The executable for project '%s' could not be found in the directory: %s. Please select the root directory where you packaged your game."),
+			FApp::GetProjectName(), *ArchiveDirectory);
 		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(DialogText));
 		return;
 	}
 
 	FScopedSlowTask Progress(1, LOCTEXT("USharpPackaging", "Packaging Project..."));
 	Progress.MakeDialog();
-	
+
 	TMap<FString, FString> Arguments;
-	Arguments.Add("ArchiveDirectory", QuotePath(ArchiveDirectory));
+	Arguments.Add("ArchiveDirectory", FCSUnrealSharpUtils::MakeQuotedPath(ArchiveDirectory));
 	Arguments.Add("BuildConfig", "Release");
 	FCSProcHelper::InvokeUnrealSharpBuildTool(BUILD_ACTION_PACKAGE_PROJECT, Arguments);
 
-	FNotificationInfo Info(FText::FromString(FString::Printf(TEXT("Project '%s' has been packaged successfully."), FApp::GetProjectName())));
+	FNotificationInfo Info(
+		FText::FromString(
+			FString::Printf(TEXT("Project '%s' has been packaged successfully."), FApp::GetProjectName())));
 	Info.ExpireDuration = 15.0f;
 	Info.bFireAndForget = true;
 	Info.ButtonDetails.Add(FNotificationButtonInfo(
-			LOCTEXT("USharpRunPackagedGame", "Run Packaged Game"),
-			LOCTEXT("", ""),
-			FSimpleDelegate::CreateStatic(&FUnrealSharpEditorModule::RunGame, ExecutablePath),
-			SNotificationItem::CS_None));
+		LOCTEXT("USharpRunPackagedGame", "Run Packaged Game"),
+		LOCTEXT("", ""),
+		FSimpleDelegate::CreateStatic(&FUnrealSharpEditorModule::RunGame, ExecutablePath),
+		SNotificationItem::CS_None));
 
 	Info.ButtonDetails.Add(FNotificationButtonInfo(
-			LOCTEXT("USharpOpenPackagedGame", "Open Folder"),
-			LOCTEXT("", ""),
-			FSimpleDelegate::CreateStatic(&FUnrealSharpEditorModule::OnExploreArchiveDirectory, ArchiveDirectory),
-			SNotificationItem::CS_None));
+		LOCTEXT("USharpOpenPackagedGame", "Open Folder"),
+		LOCTEXT("", ""),
+		FSimpleDelegate::CreateStatic(&FUnrealSharpEditorModule::OnExploreArchiveDirectory, ArchiveDirectory),
+		SNotificationItem::CS_None));
 
 	TSharedPtr<SNotificationItem> NotificationItem = FSlateNotificationManager::Get().AddNotification(Info);
 	NotificationItem->SetCompletionState(SNotificationItem::CS_None);
@@ -521,16 +617,19 @@ void FUnrealSharpEditorModule::OpenSolution()
 	{
 		OnRegenerateSolution();
 	}
-	
-	FString OpenSolutionArgs = FString::Printf(TEXT("/c \"%s\""), *SolutionPath);
-	FPlatformProcess::CreateProc(TEXT("cmd.exe"), *OpenSolutionArgs, true, true, false, nullptr, 0, nullptr, nullptr);
 
+	FString ExceptionMessage;
+	if (!ManagedUnrealSharpEditorCallbacks.OpenSolution(*SolutionPath, &ExceptionMessage))
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(ExceptionMessage), FText::FromString(TEXT("Opening C# Project Failed")));
+		return;
+	}
 };
 
 FString FUnrealSharpEditorModule::SelectArchiveDirectory()
 {
 	IDesktopPlatform* DesktopPlatform = FDesktopPlatformModule::Get();
-	if(!DesktopPlatform)
+	if (!DesktopPlatform)
 	{
 		return FString();
 	}
@@ -539,7 +638,7 @@ FString FUnrealSharpEditorModule::SelectArchiveDirectory()
 	const void* ParentWindowHandle = FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr);
 	const FString Title = LOCTEXT("USharpChooseArchiveRoot", "Find Archive Root").ToString();
 
-	if(DesktopPlatform->OpenDirectoryDialog(ParentWindowHandle, Title, FString(), DestinationFolder))
+	if (DesktopPlatform->OpenDirectoryDialog(ParentWindowHandle, Title, FString(), DestinationFolder))
 	{
 		return FPaths::ConvertRelativePathToFull(DestinationFolder);
 	}
@@ -549,39 +648,42 @@ FString FUnrealSharpEditorModule::SelectArchiveDirectory()
 
 TSharedRef<SWidget> FUnrealSharpEditorModule::GenerateUnrealSharpMenu()
 {
-	const FCSCommands& CSCommands = FCSCommands::Get();
+	const FCSUnrealSharpEditorCommands& CSCommands = FCSUnrealSharpEditorCommands::Get();
 	FMenuBuilder MenuBuilder(true, UnrealSharpCommands);
 
 	// Build
 	MenuBuilder.BeginSection("Build", LOCTEXT("Build", "Build"));
-	
+
 	MenuBuilder.AddMenuEntry(CSCommands.CompileManagedCode, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::Get().GetStyleSetName(), "LevelEditor.Recompile"));
+	                         FSlateIcon(FAppStyle::Get().GetStyleSetName(), "LevelEditor.Recompile"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.ReloadManagedCode, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::Get().GetStyleSetName(), "LevelEditor.Recompile"));
-	
+	                         FSlateIcon(FAppStyle::Get().GetStyleSetName(), "LevelEditor.Recompile"));
+
 	MenuBuilder.EndSection();
 
 	// Project
 	MenuBuilder.BeginSection("Project", LOCTEXT("Project", "Project"));
-	
+
 	MenuBuilder.AddMenuEntry(CSCommands.CreateNewProject, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
+	                         FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
 
 	MenuBuilder.AddMenuEntry(CSCommands.OpenSolution, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
-	
+	                         FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
+
 	MenuBuilder.AddMenuEntry(CSCommands.RegenerateSolution, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
-	
+	                         FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
+
+	MenuBuilder.AddMenuEntry(CSCommands.MergeManagedSlnAndNativeSln, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
+							 FSourceCodeNavigation::GetOpenSourceCodeIDEIcon());
+
 	MenuBuilder.EndSection();
 
 	// Package
 	MenuBuilder.BeginSection("Package", LOCTEXT("Package", "Package"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.PackageProject, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::Get().GetStyleSetName(), "LevelEditor.Recompile"));
+	                         FSlateIcon(FAppStyle::Get().GetStyleSetName(), "LevelEditor.Recompile"));
 
 	MenuBuilder.EndSection();
 
@@ -589,41 +691,39 @@ TSharedRef<SWidget> FUnrealSharpEditorModule::GenerateUnrealSharpMenu()
 	MenuBuilder.BeginSection("Plugin", LOCTEXT("Plugin", "Plugin"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.OpenSettings, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::Get().GetStyleSetName(), "EditorPreferences.TabIcon"));
+	                         FSlateIcon(FAppStyle::Get().GetStyleSetName(), "EditorPreferences.TabIcon"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.OpenDocumentation, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::Get().GetStyleSetName(), "MainFrame.DocumentationHome"));
+	                         FSlateIcon(FAppStyle::Get().GetStyleSetName(), "MainFrame.DocumentationHome"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.ReportBug, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::Get().GetStyleSetName(), "MainFrame.ReportABug"));
+	                         FSlateIcon(FAppStyle::Get().GetStyleSetName(), "MainFrame.ReportABug"));
 
 	MenuBuilder.EndSection();
 
 	MenuBuilder.BeginSection("Glue", LOCTEXT("Glue", "Glue"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.RefreshRuntimeGlue, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Refresh"));
+	                         FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Refresh"));
 
 	MenuBuilder.EndSection();
 
 	MenuBuilder.BeginSection("Tools", LOCTEXT("Tools", "Tools"));
 
 	MenuBuilder.AddMenuEntry(CSCommands.RepairComponents, NAME_None, TAttribute<FText>(), TAttribute<FText>(),
-		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Refresh"));
-	
+	                         FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Refresh"));
+
 	return MenuBuilder.MakeWidget();
 }
 
-void FUnrealSharpEditorModule::OpenNewProjectDialog(const FString& SuggestedProjectName)
+void FUnrealSharpEditorModule::OpenNewProjectDialog()
 {
 	TSharedRef<SWindow> AddCodeWindow = SNew(SWindow)
-	.Title(LOCTEXT("CreateNewProject", "New C# Project"))
-	.SizingRule( ESizingRule::Autosized )
-	.SupportsMinimize(false);
+		.Title(LOCTEXT("CreateNewProject", "New C# Project"))
+		.SizingRule(ESizingRule::Autosized)
+		.SupportsMinimize(false);
 
-	TSharedRef<SCSNewProjectDialog> NewProjectDialog = SNew(SCSNewProjectDialog)
-		.SuggestedProjectName(SuggestedProjectName);
-	
+	TSharedRef<SCSNewProjectDialog> NewProjectDialog = SNew(SCSNewProjectDialog);
 	AddCodeWindow->SetContent(NewProjectDialog);
 
 	FSlateApplication::Get().AddWindow(AddCodeWindow);
@@ -633,20 +733,20 @@ void FUnrealSharpEditorModule::SuggestProjectSetup()
 {
 	FString DialogText = TEXT("No C# projects were found. Would you like to create a new C# project?");
 	EAppReturnType::Type Result = FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(DialogText));
-	
+
 	if (Result == EAppReturnType::No)
 	{
 		return;
 	}
-
-	FString SuggestedProjectName = FString::Printf(TEXT("Managed%s"), FApp::GetProjectName());
-	OpenNewProjectDialog(SuggestedProjectName);
+	
+	OpenNewProjectDialog();
 }
 
 bool FUnrealSharpEditorModule::Tick(float DeltaTime)
 {
 	const UCSUnrealSharpEditorSettings* Settings = GetDefault<UCSUnrealSharpEditorSettings>();
-	if (Settings->AutomaticHotReloading == OnEditorFocus && !IsHotReloading() && HasPendingHotReloadChanges() && FApp::HasFocus())
+	if (Settings->AutomaticHotReloading == OnEditorFocus && !IsHotReloading() && HasPendingHotReloadChanges() &&
+		FApp::HasFocus())
 	{
 		StartHotReload();
 	}
@@ -656,19 +756,32 @@ bool FUnrealSharpEditorModule::Tick(float DeltaTime)
 
 void FUnrealSharpEditorModule::RegisterCommands()
 {
-	FCSCommands::Register();
+	FCSUnrealSharpEditorCommands::Register();
 	UnrealSharpCommands = MakeShareable(new FUICommandList);
-	UnrealSharpCommands->MapAction(FCSCommands::Get().CreateNewProject, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnCreateNewProject));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().CompileManagedCode, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnCompileManagedCode));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().ReloadManagedCode, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnReloadManagedCode));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().RegenerateSolution, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnRegenerateSolution));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().OpenSolution, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnOpenSolution));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().PackageProject, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnPackageProject));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().OpenSettings, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnOpenSettings));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().OpenDocumentation, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnOpenDocumentation));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().ReportBug, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnReportBug));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().RefreshRuntimeGlue, FExecuteAction::CreateRaw(this, &FUnrealSharpEditorModule::OnRefreshRuntimeGlue));
-	UnrealSharpCommands->MapAction(FCSCommands::Get().RepairComponents, FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnRepairComponents));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().CreateNewProject,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnCreateNewProject));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().CompileManagedCode,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnCompileManagedCode));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().ReloadManagedCode,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnReloadManagedCode));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().RegenerateSolution,
+	                               FExecuteAction::CreateRaw(this, &FUnrealSharpEditorModule::OnRegenerateSolution));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().OpenSolution,
+	                               FExecuteAction::CreateRaw(this, &FUnrealSharpEditorModule::OnOpenSolution));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().MergeManagedSlnAndNativeSln,
+								   FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnMergeManagedSlnAndNativeSln));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().PackageProject,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnPackageProject));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().OpenSettings,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnOpenSettings));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().OpenDocumentation,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnOpenDocumentation));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().ReportBug,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnReportBug));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().RefreshRuntimeGlue,
+							   FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnRefreshRuntimeGlue));
+	UnrealSharpCommands->MapAction(FCSUnrealSharpEditorCommands::Get().RepairComponents,
+	                               FExecuteAction::CreateStatic(&FUnrealSharpEditorModule::OnRepairComponents));
 
 	const FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
 	const TSharedRef<FUICommandList> Commands = LevelEditorModule.GetGlobalLevelEditorActions();
@@ -679,150 +792,103 @@ void FUnrealSharpEditorModule::RegisterMenu()
 {
 	UToolMenu* ToolbarMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.LevelEditorToolBar.PlayToolBar");
 	FToolMenuSection& Section = ToolbarMenu->FindOrAddSection("PluginTools");
-	
+
 	FToolMenuEntry Entry = FToolMenuEntry::InitComboButton(
-	"UnrealSharp",
-	FUIAction(),
-	FOnGetContent::CreateLambda([this](){ return GenerateUnrealSharpMenu(); }),
-	LOCTEXT("UnrealSharp_Label", "UnrealSharp"),
-	LOCTEXT("UnrealSharp_Tooltip", "List of all UnrealSharp actions"),
-	TAttribute<FSlateIcon>::CreateLambda([this]()
-	{
-		return GetMenuIcon();
-	}));
+		"UnrealSharp",
+		FUIAction(),
+		FOnGetContent::CreateLambda([this]() { return GenerateUnrealSharpMenu(); }),
+		LOCTEXT("UnrealSharp_Label", "UnrealSharp"),
+		LOCTEXT("UnrealSharp_Tooltip", "List of all UnrealSharp actions"),
+		TAttribute<FSlateIcon>::CreateLambda([this]()
+		{
+			return GetMenuIcon();
+		}));
 
 	Section.AddEntry(Entry);
 }
 
-void FUnrealSharpEditorModule::RegisterGameplayTags()
+void FUnrealSharpEditorModule::RegisterPluginTemplates()
 {
-	IGameplayTagsModule::OnTagSettingsChanged.AddStatic(&FUnrealSharpEditorModule::ProcessGameplayTags);
-	IGameplayTagsModule::OnGameplayTagTreeChanged.AddStatic(&FUnrealSharpEditorModule::ProcessGameplayTags);
-	ProcessGameplayTags();
-}
+    IPluginBrowser& PluginBrowser = IPluginBrowser::Get();
+    const FString PluginBaseDir = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(UE_PLUGIN_NAME)->GetBaseDir());
 
-void FUnrealSharpEditorModule::RegisterAssetTypes()
-{
-	UAssetManager::Get().CallOrRegister_OnCompletedInitialScan(
-		FSimpleMulticastDelegate::FDelegate::CreateStatic(&FUnrealSharpEditorModule::OnCompletedInitialScan));
-}
+    const FText BlankTemplateName = LOCTEXT("UnrealSharp_BlankLabel", "C++/C# Joint");
+	const FText CSharpOnlyTemplateName = LOCTEXT("UnrealSharp_CSharpOnlyLabel", "C# Only");
 
-void FUnrealSharpEditorModule::RegisterCollisionProfile()
-{
-	UCollisionProfile* CollisionProfile = UCollisionProfile::Get();
-	CollisionProfile->OnLoadProfileConfig.AddStatic(&FUnrealSharpEditorModule::OnCollisionProfileLoaded);
-	ProcessTraceTypeQuery();
-}
-
-void FUnrealSharpEditorModule::SaveRuntimeGlue(const FCSScriptBuilder& ScriptBuilder, const FString& FileName, const FString& Suffix)
-{
-	const FString Path = FPaths::Combine(FCSProcHelper::GetProjectGlueFolderPath(), FileName + Suffix);
-	if (!FFileHelper::SaveStringToFile(ScriptBuilder.ToString(), *Path))
-	{
-		UE_LOG(LogUnrealSharpEditor, Error, TEXT("Failed to save %s"), *FileName);
-	}
-}
-
-void FUnrealSharpEditorModule::OnCompletedInitialScan()
-{
-	IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
-	AssetRegistry.OnAssetRemoved().AddStatic(&FUnrealSharpEditorModule::OnAssetRemoved);
-	AssetRegistry.OnAssetRenamed().AddStatic(&FUnrealSharpEditorModule::OnAssetRenamed);
-	AssetRegistry.OnInMemoryAssetCreated().AddStatic(&FUnrealSharpEditorModule::OnInMemoryAssetCreated);
-	AssetRegistry.OnInMemoryAssetDeleted().AddStatic(&FUnrealSharpEditorModule::OnInMemoryAssetDeleted);
+	const FText BlankDescription = LOCTEXT("UnrealSharp_BlankTemplateDesc", "Create a blank plugin with a minimal amount of C++ and C# code.");
+	const FText CSharpOnlyDescription = LOCTEXT("UnrealSharp_CSharpOnlyTemplateDesc", "Create a blank plugin that can only contain content and C# scripts.");
 	
-	UAssetManager::Get().Register_OnAddedAssetSearchRoot(
-		FOnAddedAssetSearchRoot::FDelegate::CreateStatic(&FUnrealSharpEditorModule::OnAssetSearchRootAdded));
-
-	UAssetManagerSettings* Settings = UAssetManagerSettings::StaticClass()->GetDefaultObject<UAssetManagerSettings>();
-	Settings->OnSettingChanged().AddStatic(&FUnrealSharpEditorModule::OnAssetManagerSettingsChanged);
+    const TSharedRef<FPluginTemplateDescription> BlankTemplate = MakeShared<FCSPluginTemplateDescription>(BlankTemplateName, BlankDescription,
+        PluginBaseDir / TEXT("Templates") / TEXT("Blank"), true, EHostType::Runtime, ELoadingPhase::Default, true);
 	
-	ProcessAssetIds();
+    const TSharedRef<FPluginTemplateDescription> CSharpOnlyTemplate = MakeShared<FCSPluginTemplateDescription>(CSharpOnlyTemplateName, CSharpOnlyDescription,
+        PluginBaseDir / TEXT("Templates") / TEXT("CSharpOnly"), true, EHostType::Runtime, ELoadingPhase::Default, false);
+
+    PluginBrowser.RegisterPluginTemplate(BlankTemplate);
+    PluginBrowser.RegisterPluginTemplate(CSharpOnlyTemplate);
+
+    PluginTemplates.Add(BlankTemplate);
+    PluginTemplates.Add(CSharpOnlyTemplate);
 }
 
-bool FUnrealSharpEditorModule::IsRegisteredAssetType(const FAssetData& AssetData)
+void FUnrealSharpEditorModule::UnregisterPluginTemplates()
 {
-	return IsRegisteredAssetType(AssetData.GetClass());
+    IPluginBrowser& PluginBrowser = IPluginBrowser::Get();
+    for (const TSharedRef<FPluginTemplateDescription>& Template : PluginTemplates)
+    {
+        PluginBrowser.UnregisterPluginTemplate(Template);
+    }
 }
 
-bool FUnrealSharpEditorModule::IsRegisteredAssetType(UClass* Class)
+
+void FUnrealSharpEditorModule::OnPIEShutdown(bool IsSimulating)
 {
-	if (!IsValid(Class))
+	// Replicate UE behavior, which forces a garbage collection when exiting PIE.
+	ManagedUnrealSharpEditorCallbacks.ForceManagedGC();
+
+	if (bHasQueuedHotReload)
 	{
-		return false;
+		bHasQueuedHotReload = false;
+		StartHotReload();
+	}
+}
+
+void FUnrealSharpEditorModule::AddNewProject(const FString& ModuleName, const FString& ProjectParentFolder, const FString& ProjectRoot, const TMap<FString, FString>& ExtraArguments)
+{
+	TMap<FString, FString> Arguments = ExtraArguments;
+
+	TMap<FString, FString> SolutionArguments;
+	SolutionArguments.Add(TEXT("MODULENAME"), ModuleName);
+
+	FString ProjectFolder = FPaths::Combine(ProjectParentFolder, ModuleName);
+	FString ModuleFilePath = FPaths::Combine(ProjectFolder, ModuleName + ".cs");
+	
+	FillTemplateFile(TEXT("Module"), SolutionArguments, ModuleFilePath);
+
+	Arguments.Add(TEXT("NewProjectName"), ModuleName);
+	Arguments.Add(TEXT("NewProjectFolder"), FCSUnrealSharpUtils::MakeQuotedPath(FPaths::ConvertRelativePathToFull(ProjectParentFolder)));
+	
+	FString FullProjectRoot = FPaths::ConvertRelativePathToFull(ProjectRoot);
+	Arguments.Add(TEXT("ProjectRoot"), FCSUnrealSharpUtils::MakeQuotedPath(FullProjectRoot));
+
+	if (!FCSProcHelper::InvokeUnrealSharpBuildTool(BUILD_ACTION_GENERATE_PROJECT, Arguments))
+	{
+		UE_LOGFMT(LogUnrealSharpEditor, Error, "Failed to generate project %s in %s", *ModuleName, *ProjectParentFolder);
+		return;
 	}
 	
-	UAssetManager& AssetManager = UAssetManager::Get();
-	const UAssetManagerSettings& Settings = AssetManager.GetSettings();
+	OpenSolution();
+	AddDirectoryToWatch(FPaths::Combine(FullProjectRoot, TEXT("Script")));
+
+	FString CsProjPath = FPaths::Combine(ProjectFolder, ModuleName + ".csproj");
+
+	if (!FPaths::FileExists(CsProjPath))
+	{
+		UE_LOGFMT(LogUnrealSharpEditor, Error, "Failed to find .csproj %s in %s", *ModuleName, *ProjectParentFolder);
+		return;
+	}
 	
-	bool bIsPrimaryAsset = false;
-	for (const FPrimaryAssetTypeInfo& PrimaryAssetType : Settings.PrimaryAssetTypesToScan)
-	{
-		if (Class->IsChildOf(PrimaryAssetType.GetAssetBaseClass().Get()))
-		{
-			bIsPrimaryAsset = true;
-			break;
-		}
-	}
-	return bIsPrimaryAsset;
-}
-
-void FUnrealSharpEditorModule::OnAssetRemoved(const FAssetData& AssetData)
-{
-	if (!IsRegisteredAssetType(AssetData))
-	{
-		return;
-	}
-	WaitUpdateAssetTypes();
-}
-
-void FUnrealSharpEditorModule::OnAssetRenamed(const FAssetData& AssetData, const FString& OldObjectPath)
-{
-	if (!IsRegisteredAssetType(AssetData))
-	{
-		return;
-	}
-	WaitUpdateAssetTypes();
-}
-
-void FUnrealSharpEditorModule::OnInMemoryAssetCreated(UObject* Object)
-{
-	if (!IsRegisteredAssetType(Object))
-	{
-		return;
-	}
-	WaitUpdateAssetTypes();
-}
-
-void FUnrealSharpEditorModule::OnInMemoryAssetDeleted(UObject* Object)
-{
-	if (!IsRegisteredAssetType(Object))
-	{
-		return;
-	}
-	WaitUpdateAssetTypes();
-}
-
-void FUnrealSharpEditorModule::OnCollisionProfileLoaded(UCollisionProfile* Profile)
-{
-	GEditor->GetTimerManager()->SetTimerForNextTick(FTimerDelegate::CreateStatic(&FUnrealSharpEditorModule::ProcessTraceTypeQuery));
-}
-
-void FUnrealSharpEditorModule::OnAssetManagerSettingsChanged(UObject* Object, FPropertyChangedEvent& PropertyChangedEvent)
-{
-	WaitUpdateAssetTypes();
-	GEditor->GetTimerManager()->SetTimerForNextTick(FTimerDelegate::CreateStatic(&FUnrealSharpEditorModule::ProcessAssetTypes));
-}
-
-void FUnrealSharpEditorModule::OnPIEEnded(bool IsSimulating)
-{
-	if (!bHasQueuedHotReload)
-	{
-		return;
-	}
-
-	bHasQueuedHotReload = false;
-	StartHotReload();
+	GetManagedUnrealSharpEditorCallbacks().AddProjectToCollection(*CsProjPath);
 }
 
 bool FUnrealSharpEditorModule::FillTemplateFile(const FString& TemplateName, TMap<FString, FString>& Replacements, const FString& Path)
@@ -830,223 +896,38 @@ bool FUnrealSharpEditorModule::FillTemplateFile(const FString& TemplateName, TMa
 	const FString FullFileName = FCSProcHelper::GetPluginDirectory() / TEXT("Templates") / TemplateName + TEXT(".cs.template");
 
 	FString OutTemplate;
-	if (FFileHelper::LoadFileToString(OutTemplate, *FullFileName))
+	if (!FFileHelper::LoadFileToString(OutTemplate, *FullFileName))
 	{
-		for (const TPair<FString, FString>& Replacement : Replacements)
-		{
-			FString ReplacementKey = TEXT("%") + Replacement.Key + TEXT("%");
-			OutTemplate = OutTemplate.Replace(*ReplacementKey, *Replacement.Value);
-		}
-
-		if (!FFileHelper::SaveStringToFile(OutTemplate, *Path))
-		{
-			UE_LOG(LogUnrealSharpEditor, Error, TEXT("Failed to save %s when trying to create a template"), *Path);
-			return false;
-		}
-		
-		return true;
+		UE_LOG(LogUnrealSharpEditor, Error, TEXT("Failed to load template file %s"), *FullFileName);
+		return false;
 	}
 
-	return false;
-}
-
-void FUnrealSharpEditorModule::WaitUpdateAssetTypes()
-{
-	GEditor->GetTimerManager()->SetTimerForNextTick(FTimerDelegate::CreateStatic(&FUnrealSharpEditorModule::ProcessAssetIds));
-}
-
-void FUnrealSharpEditorModule::OnAssetSearchRootAdded(const FString& RootPath)
-{
-	WaitUpdateAssetTypes();
-}
-
-void FUnrealSharpEditorModule::ProcessGameplayTags()
-{
-	TArray<const FGameplayTagSource*> Sources;
-	UGameplayTagsManager& Manager = UGameplayTagsManager::Get();
-
-	const int32 NumValues = StaticEnum<EGameplayTagSourceType>()->NumEnums();
-	for (int32 Index = 0; Index < NumValues; Index++)
+	for (const TPair<FString, FString>& Replacement : Replacements)
 	{
-		EGameplayTagSourceType SourceType = static_cast<EGameplayTagSourceType>(Index);
-		Manager.FindTagSourcesWithType(SourceType, Sources);
+		FString ReplacementKey = TEXT("%") + Replacement.Key + TEXT("%");
+		OutTemplate = OutTemplate.Replace(*ReplacementKey, *Replacement.Value);
 	}
 
-	FCSScriptBuilder ScriptBuilder(FCSScriptBuilder::IndentType::Tabs);
-	ScriptBuilder.AppendLine(TEXT("using UnrealSharp.GameplayTags;"));
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("public static class GameplayTags"));
-	ScriptBuilder.OpenBrace();
-		
-	TArray<FName> TagNames;
-	auto GenerateGameplayTag = [&ScriptBuilder, &TagNames](const FGameplayTagTableRow& RowTag)
+	if (!FFileHelper::SaveStringToFile(OutTemplate, *Path))
 	{
-		if (TagNames.Contains(RowTag.Tag))
-		{
-			return;
-		}
-		
-		const FString TagName = RowTag.Tag.ToString();
-		const FString TagNameVariable = TagName.Replace(TEXT("."), TEXT("_"));
-		ScriptBuilder.AppendLine(FString::Printf(TEXT("public static readonly FGameplayTag %s = new(\"%s\");"), *TagNameVariable, *TagName));
-		TagNames.Add(RowTag.Tag);
-	};
-
-	for (const FGameplayTagSource* Source : Sources)
-	{
-		if (Source->SourceTagList)
-		{
-			for (const FGameplayTagTableRow& RowTag : Source->SourceTagList->GameplayTagList)
-			{
-				GenerateGameplayTag(RowTag);
-			}
-		}
-
-		if (Source->SourceRestrictedTagList)
-		{
-			for (const FGameplayTagTableRow& RowTag : Source->SourceRestrictedTagList->RestrictedGameplayTagList)
-			{
-				GenerateGameplayTag(RowTag);
-			}
-		}
+		UE_LOG(LogUnrealSharpEditor, Error, TEXT("Failed to save %s when trying to create a template"), *Path);
+		return false;
 	}
-	
-	ScriptBuilder.CloseBrace();
-	SaveRuntimeGlue(ScriptBuilder, TEXT("GameplayTags"));
+
+	return true;
 }
 
-FString ReplaceSpecialCharacters(const FString& Input)
-{
-	FString ModifiedString = Input;
-	FRegexPattern Pattern(TEXT("[^a-zA-Z0-9_]"));
-	FRegexMatcher Matcher(Pattern, ModifiedString);
-	
-	while (Matcher.FindNext())
-	{
-		int32 MatchStart = Matcher.GetMatchBeginning();
-		int32 MatchEnd = Matcher.GetMatchEnding();
-		ModifiedString = ModifiedString.Mid(0, MatchStart) + TEXT("_") + ModifiedString.Mid(MatchEnd);
-		Matcher = FRegexMatcher(Pattern, ModifiedString);
-	}
-
-	return ModifiedString;
-}
-
-void FUnrealSharpEditorModule::ProcessAssetIds()
-{
-	UAssetManager& AssetManager = UAssetManager::Get();
-	const UAssetManagerSettings& Settings = AssetManager.GetSettings();
-
-	FCSScriptBuilder ScriptBuilder(FCSScriptBuilder::IndentType::Tabs);
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("using UnrealSharp.CoreUObject;"));
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("public static class AssetIds"));
-	ScriptBuilder.OpenBrace();
-	
-	for (const FPrimaryAssetTypeInfo& PrimaryAssetType : Settings.PrimaryAssetTypesToScan)
-	{
-		TArray<FPrimaryAssetId> PrimaryAssetIdList;
-		AssetManager.GetPrimaryAssetIdList(PrimaryAssetType.PrimaryAssetType, PrimaryAssetIdList);
-		for (const FPrimaryAssetId& AssetType : PrimaryAssetIdList)
-		{
-			FString AssetName = PrimaryAssetType.PrimaryAssetType.ToString() + TEXT(".") + AssetType.PrimaryAssetName.ToString();
-			AssetName = ReplaceSpecialCharacters(AssetName);
-			
-			ScriptBuilder.AppendLine(FString::Printf(TEXT("public static readonly FPrimaryAssetId %s = new(\"%s\", \"%s\");"),
-				*AssetName, *AssetType.PrimaryAssetType.GetName().ToString(), *AssetType.PrimaryAssetName.ToString()));
-		}
-	}
-
-	ScriptBuilder.CloseBrace();
-	SaveRuntimeGlue(ScriptBuilder, TEXT("AssetIds"));
-}
-
-void FUnrealSharpEditorModule::ProcessAssetTypes()
-{
-	UAssetManager& AssetManager = UAssetManager::Get();
-	const UAssetManagerSettings& Settings = AssetManager.GetSettings();
-
-	FCSScriptBuilder ScriptBuilder(FCSScriptBuilder::IndentType::Tabs);
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("using UnrealSharp.CoreUObject;"));
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("public static class AssetTypes"));
-	ScriptBuilder.OpenBrace();
-	
-	for (const FPrimaryAssetTypeInfo& PrimaryAssetType : Settings.PrimaryAssetTypesToScan)
-	{
-		FString AssetTypeName = ReplaceSpecialCharacters(PrimaryAssetType.PrimaryAssetType.ToString());
-
-		ScriptBuilder.AppendLine(FString::Printf(TEXT("public static readonly FPrimaryAssetType %s = new(\"%s\");"),
-			*AssetTypeName, *PrimaryAssetType.PrimaryAssetType.ToString()));
-	}
-
-	ScriptBuilder.CloseBrace();
-	SaveRuntimeGlue(ScriptBuilder, TEXT("AssetTypes"));
-}
-
-void FUnrealSharpEditorModule::ProcessTraceTypeQuery()
-{
-	// Initialize CollisionProfile in-case it's not loaded yet
-	UCollisionProfile::Get();
-	
-	FCSScriptBuilder ScriptBuilder(FCSScriptBuilder::IndentType::Tabs);
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("using UnrealSharp.Engine;"));
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("public enum ETraceChannel"));
-	ScriptBuilder.OpenBrace();
-
-	// Hardcoded values for Visibility and Camera. See CollisionProfile.cpp:356
-	{
-		ScriptBuilder.AppendLine(TEXT("Visibility = 0,"));
-		ScriptBuilder.AppendLine(TEXT("Camera = 1,"));
-	}
-
-	UEnum* TraceTypeQueryEnum = StaticEnum<ETraceTypeQuery>();
-	constexpr int32 NumChannels = TraceTypeQuery_MAX;
-	constexpr int32 StartIndex = 2;
-	
-	for (int i = StartIndex; i < NumChannels; i++)
-	{
-		if (TraceTypeQueryEnum->HasMetaData(TEXT("Hidden"), i) || i == NumChannels - 1)
-		{
-			continue;
-		}
-		
-		FString ChannelName = TraceTypeQueryEnum->GetMetaData(TEXT("ScriptName"), i);
-		ChannelName.RemoveFromStart(TEXT("ECC_"));
-		ScriptBuilder.AppendLine(FString::Printf(TEXT("%s = %d,"), *ChannelName, i));
-	}
-
-	ScriptBuilder.CloseBrace();
-
-	ScriptBuilder.AppendLine();
-	ScriptBuilder.AppendLine(TEXT("public static class TraceChannelStatics"));
-	ScriptBuilder.OpenBrace();
-	
-	ScriptBuilder.AppendLine(TEXT("public static ETraceTypeQuery ToQuery(this ETraceChannel traceTypeQueryHelper)"));
-	ScriptBuilder.OpenBrace();
-	ScriptBuilder.AppendLine(TEXT("return (ETraceTypeQuery)traceTypeQueryHelper;"));
-	ScriptBuilder.CloseBrace();
-	
-	ScriptBuilder.CloseBrace();
-	
-	SaveRuntimeGlue(ScriptBuilder, TEXT("TraceChannel"));
-}
-
-void FUnrealSharpEditorModule::OnStructRebuilt(UScriptStruct* NewStruct)
+void FUnrealSharpEditorModule::OnStructRebuilt(UCSScriptStruct* NewStruct)
 {
 	RebuiltStructs.Add(NewStruct);
 }
 
-void FUnrealSharpEditorModule::OnClassRebuilt(UClass* NewClass)
+void FUnrealSharpEditorModule::OnClassRebuilt(UCSClass* NewClass)
 {
 	RebuiltClasses.Add(NewClass);
 }
 
-void FUnrealSharpEditorModule::OnEnumRebuilt(UEnum* NewEnum)
+void FUnrealSharpEditorModule::OnEnumRebuilt(UCSEnum* NewEnum)
 {
 	RebuiltEnums.Add(NewEnum);
 }
@@ -1054,51 +935,47 @@ void FUnrealSharpEditorModule::OnEnumRebuilt(UEnum* NewEnum)
 bool FUnrealSharpEditorModule::IsPinAffectedByReload(const FEdGraphPinType& PinType) const
 {
 	UObject* PinSubCategoryObject = PinType.PinSubCategoryObject.Get();
-	if (!IsValid(PinSubCategoryObject) || !Manager->IsManagedField(PinSubCategoryObject))
+	if (!IsValid(PinSubCategoryObject) || !Manager->IsManagedType(PinSubCategoryObject))
 	{
 		return false;
 	}
 
-	if (PinSubCategoryObject->IsA<UClass>())
+	auto IsPinTypeRebuilt = [this](UObject* PinSubCategoryObject) -> bool
 	{
-		UClass* Class = static_cast<UClass*>(PinSubCategoryObject);
-		return RebuiltClasses.Contains(Class);
-	}
-
-	if (PinSubCategoryObject->IsA<UEnum>())
-	{
-		UEnum* Enum = static_cast<UEnum*>(PinSubCategoryObject);
-		return RebuiltEnums.Contains(Enum);
-	}
-	
-	if (PinSubCategoryObject->IsA<UScriptStruct>())
-	{
-		UScriptStruct* Struct = Cast<UScriptStruct>(PinSubCategoryObject);
-		return RebuiltStructs.Contains(Struct);
-	}
-
-	if (PinSubCategoryObject->IsA<UEnum>())
-	{
-		UEnum* Enum = Cast<UEnum>(PinSubCategoryObject);
-		return RebuiltEnums.Contains(Enum);
-	}
-	
-	if (PinType.IsMap())
-	{
-		UObject* MapValueType = PinType.PinValueType.TerminalSubCategoryObject.Get();
-		if (UScriptStruct* Struct = Cast<UScriptStruct>(MapValueType))
-		{
-			return RebuiltStructs.Contains(Struct);
-		}
-
-		if (UClass* Class = Cast<UClass>(MapValueType))
+		if (UCSClass* Class = Cast<UCSClass>(PinSubCategoryObject))
 		{
 			return RebuiltClasses.Contains(Class);
 		}
 
-		if (UEnum* Enum = Cast<UEnum>(MapValueType))
+		if (UCSEnum* Enum = Cast<UCSEnum>(PinSubCategoryObject))
 		{
 			return RebuiltEnums.Contains(Enum);
+		}
+
+		if (UCSScriptStruct* Struct = Cast<UCSScriptStruct>(PinSubCategoryObject))
+		{
+			return RebuiltStructs.Contains(Struct);
+		}
+
+		if (UCSEnum* Enum = Cast<UCSEnum>(PinSubCategoryObject))
+		{
+			return RebuiltEnums.Contains(Enum);
+		}
+
+		return false;
+	};
+
+	if (!IsPinTypeRebuilt(PinSubCategoryObject))
+	{
+		return false;
+	}
+
+	if (PinType.IsMap() && PinType.PinValueType.TerminalSubCategoryObject.IsValid())
+	{
+		UObject* MapValueType = PinType.PinValueType.TerminalSubCategoryObject.Get();
+		if (IsValid(MapValueType) && Manager->IsManagedType(MapValueType))
+		{
+			return IsPinTypeRebuilt(MapValueType);
 		}
 	}
 
@@ -1116,6 +993,8 @@ bool FUnrealSharpEditorModule::IsNodeAffectedByReload(UEdGraphNode* Node) const
 				return true;
 			}
 		}
+
+		return false;
 	}
 
 	for (UEdGraphPin* Pin : Node->Pins)
@@ -1129,6 +1008,29 @@ bool FUnrealSharpEditorModule::IsNodeAffectedByReload(UEdGraphNode* Node) const
 	return false;
 }
 
+void FUnrealSharpEditorModule::AddDirectoryToWatch(const FString& Directory)
+{
+	if (WatchingDirectories.Contains(Directory))
+	{
+		return;
+	}
+	
+	if (!FPaths::DirectoryExists(Directory))
+	{
+		FPlatformFileManager::Get().GetPlatformFile().CreateDirectory(*Directory);
+	}
+
+	FDirectoryWatcherModule& DirectoryWatcherModule = FModuleManager::LoadModuleChecked<FDirectoryWatcherModule>("DirectoryWatcher");
+	
+	FDelegateHandle Handle;
+	DirectoryWatcherModule.Get()->RegisterDirectoryChangedCallback_Handle(
+		Directory,
+		IDirectoryWatcher::FDirectoryChanged::CreateRaw(this, &FUnrealSharpEditorModule::OnCSharpCodeModified),
+		Handle);
+
+	WatchingDirectories.Add(Directory);
+}
+
 void FUnrealSharpEditorModule::RefreshAffectedBlueprints()
 {
 	if (RebuiltStructs.IsEmpty() && RebuiltClasses.IsEmpty() && RebuiltEnums.IsEmpty())
@@ -1136,65 +1038,56 @@ void FUnrealSharpEditorModule::RefreshAffectedBlueprints()
 		// Early out if nothing has changed its structure.
 		return;
 	}
-	
-	TSet<UBlueprint*> AffectedBlueprints;
+
+	TArray<UBlueprint*> AffectedBlueprints;
 	for (TObjectIterator<UBlueprint> BlueprintIt; BlueprintIt; ++BlueprintIt)
 	{
 		UBlueprint* Blueprint = *BlueprintIt;
-		if (!IsValid(Blueprint->GeneratedClass) || FCSGeneratedClassBuilder::IsManagedType(Blueprint->GeneratedClass))
+		if (!IsValid(Blueprint->GeneratedClass) || FCSClassUtilities::IsManagedClass(Blueprint->GeneratedClass))
 		{
-			continue;
+			return;
 		}
 
-		bool BlueprintHasBeenModified = false;
+		TArray<UK2Node*> AllNodes;
+		FBlueprintEditorUtils::GetAllNodesOfClass<UK2Node>(Blueprint, AllNodes);
 
-		TArray<UK2Node*> AllBlueprintNodes;
-		FBlueprintEditorUtils::GetAllNodesOfClass<UK2Node>(Blueprint, AllBlueprintNodes);
-		
-		for (UK2Node* BlueprintNode : AllBlueprintNodes)
+		for (UK2Node* Node : AllNodes)
 		{
-			if (IsNodeAffectedByReload(BlueprintNode))
+			if (IsNodeAffectedByReload(Node))
 			{
-				BlueprintNode->ReconstructNode();
-				BlueprintHasBeenModified = true;
+				Node->ReconstructNode();
 			}
 		}
 
-		if (BlueprintHasBeenModified)
-		{
-			AffectedBlueprints.Add(Blueprint);
-		}
+		AffectedBlueprints.Add(Blueprint);
 	}
-	
+
 	for (UBlueprint* Blueprint : AffectedBlueprints)
 	{
-		FKismetEditorUtilities::CompileBlueprint(Blueprint);
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipGarbageCollection);
 	}
-	
-	RebuiltStructs.Empty();
-	RebuiltClasses.Empty();
-	RebuiltEnums.Empty();
+
+	RebuiltStructs.Reset();
+	RebuiltClasses.Reset();
+	RebuiltEnums.Reset();
+
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 }
 
 FSlateIcon FUnrealSharpEditorModule::GetMenuIcon() const
 {
 	if (HasHotReloadFailed())
 	{
-		return FSlateIcon(FCSStyle::GetStyleSetName(), "UnrealSharp.Toolbar.Fail"); 
+		return FSlateIcon(FCSStyle::GetStyleSetName(), "UnrealSharp.Toolbar.Fail");
 	}
 	if (HasPendingHotReloadChanges())
 	{
-		return FSlateIcon(FCSStyle::GetStyleSetName(), "UnrealSharp.Toolbar.Modified"); 
+		return FSlateIcon(FCSStyle::GetStyleSetName(), "UnrealSharp.Toolbar.Modified");
 	}
-	
+
 	return FSlateIcon(FCSStyle::GetStyleSetName(), "UnrealSharp.Toolbar");
 }
 
-FString FUnrealSharpEditorModule::QuotePath(const FString& Path)
-{
-	return FString::Printf(TEXT("\"%s\""), *Path);
-}
-
 #undef LOCTEXT_NAMESPACE
-    
+
 IMPLEMENT_MODULE(FUnrealSharpEditorModule, UnrealSharpEditor)

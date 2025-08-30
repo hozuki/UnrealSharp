@@ -1,8 +1,12 @@
-﻿using System;
-using System.Linq;
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
+using System;
+using System.Collections.Immutable;
+using System.Linq;
+using System.Reflection;
+using System.Text;
 
 namespace UnrealSharp.SourceGenerators;
 
@@ -46,7 +50,7 @@ public static class AnalyzerStatics
     {
         foreach (var attribute in symbol.GetAttributes())
         {
-            if (attribute.AttributeClass.Name == attributeName)
+            if (attribute.AttributeClass?.Name == attributeName)
             {
                 return true;
             }
@@ -86,7 +90,7 @@ public static class AnalyzerStatics
 
     public static bool InheritsFrom(INamedTypeSymbol symbol, string baseTypeName)
     {
-        INamedTypeSymbol currentSymbol = symbol;
+        INamedTypeSymbol? currentSymbol = symbol;
 
         while (currentSymbol != null)
         {
@@ -129,4 +133,51 @@ public static class AnalyzerStatics
                ContainerInterfaces.Contains(symbol.Name);
     }
     
+    public static string GenerateUniqueMethodName(ClassDeclarationSyntax containingClass, string suffix)
+    {
+        int counter = 1;
+        ImmutableHashSet<string> existingNames = containingClass.Members
+            .OfType<MethodDeclarationSyntax>()
+            .Select(m => m.Identifier.ValueText)
+            .ToImmutableHashSet();
+
+        string methodName;
+        do
+        {
+            methodName = $"Generated_{suffix}_{counter++}";
+        } 
+        while (existingNames.Contains(methodName));
+
+        return methodName;
+    }
+
+    public static string GetFullNamespace(this CSharpSyntaxNode declaration)
+    {
+        var namespaceNode = declaration.FirstAncestorOrSelf<BaseNamespaceDeclarationSyntax>();
+        var namespaceBuilder = new StringBuilder();
+        if (namespaceNode != null)
+        {
+            namespaceBuilder.Append(namespaceNode.Name.ToString());
+            var currentNamespace = namespaceNode.Parent as BaseNamespaceDeclarationSyntax;
+            while (currentNamespace != null)
+            {
+                namespaceBuilder.Insert(0, $"{currentNamespace.Name}.");
+                currentNamespace = currentNamespace.Parent as BaseNamespaceDeclarationSyntax;
+            }
+        }
+
+        return namespaceBuilder.ToString();
+    }
+
+    public static string? GetAnnotatedTypeName(this TypeSyntax? type, SemanticModel model)
+    {
+        if (type is null)
+        {
+            return null;
+        }
+
+        var typeInfo = model.GetTypeInfo(type).Type;
+        return type is NullableTypeSyntax ?
+            typeInfo?.WithNullableAnnotation(NullableAnnotation.Annotated).ToString() : typeInfo?.ToString();
+    }
 }

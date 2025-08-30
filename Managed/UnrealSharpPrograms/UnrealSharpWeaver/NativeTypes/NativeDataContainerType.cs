@@ -1,26 +1,32 @@
+﻿using System.Collections.Immutable;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Mono.Cecil.Rocks;
 using UnrealSharpWeaver.MetaData;
 using UnrealSharpWeaver.TypeProcessors;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.NativeTypes;
 
 public class NativeDataContainerType : NativeDataType
 {
     public PropertyMetaData InnerProperty { get; set; }
+
+    private TypeReference? _containerMarshallerType;
+    private MethodReference? _containerMashallerCtor;
+    private FieldDefinition? _containerMarshallerField;
+
+    private MethodReference? _fromNative;
+    private MethodReference? _toNative;
+
+    private FieldDefinition? _nativePropertyField;
+
+    private MethodReference? _copyDestructInstance;
     
-    protected TypeReference ContainerMarshallerType;
-    protected MethodReference ContainerMashallerCtor;
-    protected FieldDefinition ContainerMarshallerField;
-    protected TypeReference[] ContainerMarshallerTypeParameters;
+    protected virtual AssemblyDefinition MarshallerAssembly => WeaverImporter.Instance.UnrealSharpAssembly;
+    protected virtual string MarshallerNamespace => WeaverImporter.UnrealSharpNamespace;
     
-    protected MethodReference FromNative;
-    protected MethodReference ToNative;
-    
-    protected FieldDefinition NativePropertyField;
-    
-    protected MethodReference? CopyDestructInstance;
+    protected TypeReference[] ContainerMarshallerTypeParameters { get; set; } = [];
     
     public NativeDataContainerType(TypeReference typeRef, int containerDim, PropertyType propertyType, TypeReference value) : base(typeRef, containerDim, propertyType)
     {
@@ -40,7 +46,7 @@ public class NativeDataContainerType : NativeDataType
     
     public virtual void InitializeMarshallerParameters()
     {
-        ContainerMarshallerTypeParameters = [WeaverHelper.ImportType(InnerProperty.PropertyDataType.CSharpType)];
+        ContainerMarshallerTypeParameters = [InnerProperty.PropertyDataType.CSharpType.ImportType()];
     }
     
     public virtual string GetContainerWrapperType()
@@ -64,7 +70,7 @@ public class NativeDataContainerType : NativeDataType
         InnerProperty.PropertyDataType.PrepareForRewrite(typeDefinition, propertyMetadata, "");
 
         // Ensure that IList<T> itself is imported.
-        WeaverHelper.ImportType(CSharpType);
+        CSharpType.ImportType();
 
         InitializeMarshallerParameters();
 
@@ -75,22 +81,19 @@ public class NativeDataContainerType : NativeDataType
         if (outer is MethodDefinition method)
         {
             prefix = method.Name + "_" + prefix;
-            TypeReference genericCopyMarshallerTypeRef = WeaverHelper.FindTypeInAssembly(WeaverHelper.BindingsAssembly, 
-                GetCopyContainerMarshallerName(), WeaverHelper.UnrealSharpNamespace)!;
+            TypeReference genericCopyMarshallerTypeRef = MarshallerAssembly.FindType(GetCopyContainerMarshallerName(), MarshallerNamespace)!;
             
-            ContainerMarshallerType = WeaverHelper.ImportType(genericCopyMarshallerTypeRef.Resolve().MakeGenericInstanceType(ContainerMarshallerTypeParameters));
+            _containerMarshallerType = genericCopyMarshallerTypeRef.Resolve().MakeGenericInstanceType(ContainerMarshallerTypeParameters).ImportType();
             
-            CopyDestructInstance = WeaverHelper.FindMethod(ContainerMarshallerType.Resolve(), "DestructInstance")!;
-            CopyDestructInstance = FunctionProcessor.MakeMethodDeclaringTypeGeneric(CopyDestructInstance, ContainerMarshallerTypeParameters);
+            _copyDestructInstance = _containerMarshallerType.Resolve().FindMethod("DestructInstance")!;
+            _copyDestructInstance = FunctionProcessor.MakeMethodDeclaringTypeGeneric(_copyDestructInstance, ContainerMarshallerTypeParameters);
             
             fieldAttributes |= FieldAttributes.Static;
         }
         else
         {
-            TypeReference genericCopyMarshallerTypeRef = WeaverHelper.FindTypeInAssembly(WeaverHelper.BindingsAssembly, 
-                GetContainerMarshallerName(), WeaverHelper.UnrealSharpNamespace)!;
-            
-            ContainerMarshallerType = WeaverHelper.ImportType(genericCopyMarshallerTypeRef.Resolve().MakeGenericInstanceType(ContainerMarshallerTypeParameters));
+            TypeReference genericCopyMarshallerTypeRef = MarshallerAssembly.FindType(GetContainerMarshallerName(), MarshallerNamespace)!;
+            _containerMarshallerType = genericCopyMarshallerTypeRef.Resolve().MakeGenericInstanceType(ContainerMarshallerTypeParameters).ImportType();
 
             if (propertyMetadata.MemberRef is PropertyDefinition propertyDefinition)
             {
@@ -99,28 +102,28 @@ public class NativeDataContainerType : NativeDataType
             }
         }
         
-        TypeDefinition arrTypeDef = ContainerMarshallerType.Resolve();
+        TypeDefinition arrTypeDef = _containerMarshallerType.Resolve();
         
-        ContainerMashallerCtor = arrTypeDef.GetConstructors().Single();
-        ContainerMashallerCtor = WeaverHelper.ImportMethod(ContainerMashallerCtor);
-        ContainerMashallerCtor = FunctionProcessor.MakeMethodDeclaringTypeGeneric(ContainerMashallerCtor, ContainerMarshallerTypeParameters);
+        _containerMashallerCtor = arrTypeDef.GetConstructors().Single();
+        _containerMashallerCtor = _containerMashallerCtor.ImportMethod();
+        _containerMashallerCtor = FunctionProcessor.MakeMethodDeclaringTypeGeneric(_containerMashallerCtor, ContainerMarshallerTypeParameters);
         
-        FromNative = WeaverHelper.FindMethod(arrTypeDef, "FromNative")!;
-        FromNative = FunctionProcessor.MakeMethodDeclaringTypeGeneric(FromNative, ContainerMarshallerTypeParameters);
+        _fromNative = arrTypeDef.FindMethod("FromNative")!;
+        _fromNative = FunctionProcessor.MakeMethodDeclaringTypeGeneric(_fromNative, ContainerMarshallerTypeParameters);
 
-        ToNative = WeaverHelper.FindMethod(arrTypeDef, "ToNative")!;
-        ToNative = FunctionProcessor.MakeMethodDeclaringTypeGeneric(ToNative, ContainerMarshallerTypeParameters);
+        _toNative = arrTypeDef.FindMethod("ToNative")!;
+        _toNative = FunctionProcessor.MakeMethodDeclaringTypeGeneric(_toNative, ContainerMarshallerTypeParameters);
         
-        ContainerMarshallerField = WeaverHelper.AddFieldToType(typeDefinition, prefix + "Marshaller", ContainerMarshallerType, fieldAttributes);
-        NativePropertyField = propertyMetadata.NativePropertyField!;
+        _containerMarshallerField = typeDefinition.AddField(prefix + "Marshaller", _containerMarshallerType, fieldAttributes);
+        _nativePropertyField = propertyMetadata.NativePropertyField!;
     }
 
-    public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr, FieldDefinition fieldDefinition)
+    public override void WriteGetter(TypeDefinition type, MethodDefinition getter, Instruction[] loadBufferPtr, FieldDefinition? fieldDefinition)
     {
         ILProcessor processor = InitPropertyAccessor(getter);
 
         processor.Emit(OpCodes.Ldarg_0);
-        processor.Emit(OpCodes.Ldfld, ContainerMarshallerField);
+        processor.Emit(OpCodes.Ldfld, _containerMarshallerField);
 
         // Save the position of the branch instruction for later, when we have a reference to its target.
         processor.Emit(OpCodes.Ldarg_0);
@@ -129,14 +132,19 @@ public class NativeDataContainerType : NativeDataType
         processor.Emit(OpCodes.Ldsfld, fieldDefinition);
         EmitDynamicArrayMarshallerDelegates(processor, type);
 
-        MethodDefinition? constructor = ContainerMarshallerType.Resolve().GetConstructors().Single();
-        processor.Emit(OpCodes.Newobj, FunctionProcessor.MakeMethodDeclaringTypeGeneric(WeaverHelper.UserAssembly.MainModule.ImportReference(constructor), ContainerMarshallerTypeParameters));
-        processor.Emit(OpCodes.Stfld, ContainerMarshallerField);
+        if (_containerMarshallerType == null)
+        {
+            throw new InvalidOperationException("Container marshaller type is null");
+        }
+
+        MethodDefinition? constructor = _containerMarshallerType.Resolve().GetConstructors().Single();
+        processor.Emit(OpCodes.Newobj, FunctionProcessor.MakeMethodDeclaringTypeGeneric(WeaverImporter.Instance.CurrentWeavingAssembly.MainModule.ImportReference(constructor), ContainerMarshallerTypeParameters));
+        processor.Emit(OpCodes.Stfld, _containerMarshallerField);
 
         // Store the branch destination
         processor.Emit(OpCodes.Ldarg_0);
         Instruction branchTarget = processor.Body.Instructions[^1];
-        processor.Emit(OpCodes.Ldfld, ContainerMarshallerField);
+        processor.Emit(OpCodes.Ldfld, _containerMarshallerField);
         
         foreach (Instruction inst in loadBufferPtr)
         {
@@ -144,7 +152,7 @@ public class NativeDataContainerType : NativeDataType
         }
         
         processor.Emit(OpCodes.Ldc_I4_0);
-        processor.Emit(OpCodes.Call, FromNative);
+        processor.Emit(OpCodes.Call, _fromNative);
         
         //Now insert the branch
         Instruction branchInstruction = processor.Create(OpCodes.Brtrue_S, branchTarget);
@@ -154,9 +162,12 @@ public class NativeDataContainerType : NativeDataType
     }
 
     public override void WriteSetter(TypeDefinition type, MethodDefinition setter, Instruction[] loadBufferPtr,
-        FieldDefinition fieldDefinition)
+        FieldDefinition? fieldDefinition)
     {
-        
+        ILProcessor processor = BeginSimpleSetter(setter);
+        Instruction loadValue = processor.Create(OpCodes.Ldarg_1);
+        WriteMarshalToNative(processor, type, loadBufferPtr, processor.Create(OpCodes.Ldc_I4_0), loadValue);
+        setter.FinalizeMethod();
     }
 
     public override void WriteLoad(ILProcessor processor, TypeDefinition type, Instruction loadBufferInstruction,
@@ -202,7 +213,7 @@ public class NativeDataContainerType : NativeDataType
         }
         
         processor.Emit(OpCodes.Ldc_I4_0);
-        processor.Emit(OpCodes.Call, FromNative);
+        processor.Emit(OpCodes.Call, _fromNative);
     }
 
     public override void WriteMarshalToNative(ILProcessor processor, TypeDefinition type, Instruction[] loadBufferPtr,
@@ -223,7 +234,7 @@ public class NativeDataContainerType : NativeDataType
             processor.Append(i);
         }
         
-        processor.Emit(OpCodes.Call, ToNative);
+        processor.Emit(OpCodes.Call, _toNative);
     }
 
     public override IList<Instruction>? WriteMarshalToNativeWithCleanup(ILProcessor processor, TypeDefinition type,
@@ -241,26 +252,31 @@ public class NativeDataContainerType : NativeDataType
         processor.Emit(OpCodes.Brtrue_S, branchTarget);
         
         processor.Emit(OpCodes.Ldarg_0);
-        processor.Emit(OpCodes.Ldsfld, NativePropertyField);
+        processor.Emit(OpCodes.Ldsfld, _nativePropertyField);
         
         EmitDynamicArrayMarshallerDelegates(processor, type);
         
-        processor.Emit(OpCodes.Newobj, ContainerMashallerCtor);
-        processor.Emit(OpCodes.Stfld, ContainerMarshallerField);
+        processor.Emit(OpCodes.Newobj, _containerMashallerCtor);
+        processor.Emit(OpCodes.Stfld, _containerMarshallerField);
         
         processor.Append(branchTarget);
     }
     
     private void AppendLoadMarshallerInstructions(ILProcessor processor)
     {
-        if (ContainerMarshallerField.IsStatic)
+        if (_containerMarshallerField == null)
+        {
+            throw new InvalidOperationException("Container marshaller field is null");
+        }
+        
+        if (_containerMarshallerField.IsStatic)
         {  
-            processor.Emit(OpCodes.Ldsfld, ContainerMarshallerField);
+            processor.Emit(OpCodes.Ldsfld, _containerMarshallerField);
         }
         else
         {
             processor.Emit(OpCodes.Ldarg_0);
-            processor.Emit(OpCodes.Ldfld, ContainerMarshallerField);
+            processor.Emit(OpCodes.Ldfld, _containerMarshallerField);
         }
 
     }

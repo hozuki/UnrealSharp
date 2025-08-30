@@ -1,5 +1,4 @@
 ﻿#include "CSGeneratedClassBuilder.h"
-
 #include "CSAssembly.h"
 #include "CSGeneratedInterfaceBuilder.h"
 #include "CSManager.h"
@@ -10,95 +9,76 @@
 #include "UObject/UnrealType.h"
 #include "Engine/Blueprint.h"
 #include "Extensions/DeveloperSettings/CSDeveloperSettings.h"
-#include "TypeGenerator/CSSkeletonClass.h"
+#include "TypeInfo/CSClassInfo.h"
 #include "UnrealSharpCore/TypeGenerator/CSClass.h"
 #include "UnrealSharpCore/TypeGenerator/Factories/CSFunctionFactory.h"
 #include "UnrealSharpCore/TypeGenerator/Factories/CSPropertyFactory.h"
 #include "UnrealSharpUtilities/UnrealSharpUtils.h"
+#include "Utils/CSClassUtilities.h"
 
-FCSGeneratedClassBuilder::FCSGeneratedClassBuilder(const TSharedPtr<FCSClassMetaData>& InTypeMetaData, const TSharedPtr<FCSAssembly>& InOwningAssembly): TCSGeneratedTypeBuilder(InTypeMetaData, InOwningAssembly)
+UCSGeneratedClassBuilder::UCSGeneratedClassBuilder()
 {
 	RedirectClasses.Add(UDeveloperSettings::StaticClass(), UCSDeveloperSettings::StaticClass());
 }
 
-void FCSGeneratedClassBuilder::RebuildType()
+void UCSGeneratedClassBuilder::RebuildType(UField* TypeToBuild, const TSharedPtr<FCSManagedTypeInfo>& ManagedTypeInfo) const
 {
-	if (!Field->GetClassInfo().IsValid())
-	{
-		TSharedPtr<FCSharpClassInfo> ClassInfo = OwningAssembly->FindClassInfo(TypeMetaData->FieldName);
-		Field->SetClassInfo(ClassInfo);
-	}
-
+	UCSClass* Field = CastChecked<UCSClass>(TypeToBuild);
+	TSharedPtr<FCSClassMetaData> TypeMetaData = ManagedTypeInfo->GetTypeMetaData<FCSClassMetaData>();
+	
 	UClass* CurrentSuperClass = Field->GetSuperClass();
 	if (!IsValid(CurrentSuperClass) || CurrentSuperClass->GetFName() != TypeMetaData->ParentClass.FieldName.GetName())
 	{
 		UClass* SuperClass = TypeMetaData->ParentClass.GetOwningClass();
-		if (UClass** RedirectedClass = RedirectClasses.Find(SuperClass))
+		if (const TWeakObjectPtr<UClass>* RedirectedClass = RedirectClasses.Find(SuperClass))
 		{
-			SuperClass = *RedirectedClass;
+			SuperClass = RedirectedClass->Get();
 		}
 
 		CurrentSuperClass = SuperClass;
 	}
 	
 	Field->SetSuperStruct(CurrentSuperClass);
+    FCSMetaDataUtils::ApplyMetaData(TypeMetaData->MetaData, Field);
+
+	// Reset for each rebuild of the class, so it doesn't accumulate properties from previous builds.
+	Field->NumReplicatedProperties = 0;
 	
 #if WITH_EDITOR
-	if (FUnrealSharpUtils::IsStandalonePIE())
+	if (FCSUnrealSharpUtils::IsStandalonePIE())
 	{
 		// Since the BP-compiler is not present in standalone, we just do a normal class creation like in a packaged game.
 		// Some things still reference the Blueprint in standalone, so we need to create it.
-		CreateBlueprint(CurrentSuperClass);
-		CreateClass(CurrentSuperClass);
+		CreateBlueprint(TypeMetaData, Field, CurrentSuperClass);
+		CreateClass(TypeMetaData, Field, CurrentSuperClass);
 	}
 	else
 	{
-		CreateClassEditor(CurrentSuperClass);
+		CreateClassEditor(TypeMetaData, Field, CurrentSuperClass);
 	}
 #else
-	CreateClass(CurrentSuperClass);
+	CreateClass(TypeMetaData, Field, CurrentSuperClass);
 #endif
 }
 
 #if WITH_EDITOR
-void FCSGeneratedClassBuilder::UpdateType()
+void UCSGeneratedClassBuilder::CreateClassEditor(TSharedPtr<FCSClassMetaData> TypeMetaData, UCSClass* Field, UClass* SuperClass)
 {
-	UpdateClassDefaultObject();
-	UCSManager::Get().OnClassReloadedEvent().Broadcast(Field);
-}
-
-void FCSGeneratedClassBuilder::CreateClassEditor(UClass* SuperClass)
-{
-	CreateBlueprint(SuperClass);
+	CreateBlueprint(TypeMetaData, Field, SuperClass);
 	UCSManager::Get().OnNewClassEvent().Broadcast(Field);
+
+	TryUnregisterDynamicSubsystem(Field);
 }
 
-void FCSGeneratedClassBuilder::UpdateClassDefaultObject() const
-{
-	UObject* ClassDefaultObject = Field->ClassDefaultObject;
-	ClassDefaultObject->ClearFlags(RF_Public);
-	ClassDefaultObject->SetFlags(RF_Transient);
-	ClassDefaultObject->RemoveFromRoot();
-	ClassDefaultObject->Rename(nullptr, GetTransientPackage(), REN_ForceNoResetLoaders | REN_DontCreateRedirectors | REN_DoNotDirty | REN_NonTransactional);
-	ClassDefaultObject->MarkAsGarbage();
-	Field->ClassDefaultObject = nullptr;
-	
-	OwningAssembly->RemoveManagedObject(ClassDefaultObject);
-	
-	Field->GetDefaultObject(true);
-}
-
-void FCSGeneratedClassBuilder::CreateBlueprint(UClass* SuperClass)
+void UCSGeneratedClassBuilder::CreateBlueprint(TSharedPtr<FCSClassMetaData> TypeMetaData, UCSClass* Field, UClass* SuperClass)
 {
 	UBlueprint* Blueprint = static_cast<UBlueprint*>(Field->ClassGeneratedBy);
 	if (!Blueprint)
 	{
 		UPackage* Package = TypeMetaData->GetOwningPackage();
-		FName BlueprintName = FCSMetaDataUtils::GetAdjustedFieldName(TypeMetaData->FieldName);
-		
-		Blueprint = NewObject<UCSBlueprint>(Package, *BlueprintName.ToString(), RF_Public | RF_Standalone);
+		FString BlueprintName = FCSMetaDataUtils::GetAdjustedFieldName(TypeMetaData->FieldName);
+		Blueprint = NewObject<UCSBlueprint>(Package, *BlueprintName, RF_Public | RF_Standalone);
 		Blueprint->GeneratedClass = Field;
-		Blueprint->BlueprintNamespace = TypeMetaData->FieldName.GetNamespace().GetName();
 		Blueprint->ParentClass = SuperClass;
 		
 		Field->ClassGeneratedBy = Blueprint;
@@ -106,7 +86,7 @@ void FCSGeneratedClassBuilder::CreateBlueprint(UClass* SuperClass)
 }
 #endif
 
-void FCSGeneratedClassBuilder::CreateClass(UClass* SuperClass)
+void UCSGeneratedClassBuilder::CreateClass(TSharedPtr<FCSClassMetaData> TypeMetaData, UCSClass* Field, UClass* SuperClass)
 {
 	Field->ClassFlags = TypeMetaData->ClassFlags | SuperClass->ClassFlags & CLASS_ScriptInherit;
 
@@ -130,7 +110,7 @@ void FCSGeneratedClassBuilder::CreateClass(UClass* SuperClass)
 	FCSFunctionFactory::GenerateFunctions(Field, TypeMetaData->Functions);
 
 	//Finalize class
-	Field->ClassConstructor = &FCSGeneratedClassBuilder::ManagedObjectConstructor;
+	Field->ClassConstructor = &UCSGeneratedClassBuilder::ManagedObjectConstructor;
 
 	Field->Bind();
 	Field->StaticLink(true);
@@ -143,37 +123,43 @@ void FCSGeneratedClassBuilder::CreateClass(UClass* SuperClass)
 	Field->SetUpRuntimeReplicationData();
 	Field->UpdateCustomPropertyListForPostConstruction();
 
-	RegisterFieldToLoader(ENotifyRegistrationType::NRT_Class);
-	TryRegisterSubsystem(Field);
+	RegisterFieldToLoader(Field, ENotifyRegistrationType::NRT_Class);
+	TryRegisterDynamicSubsystem(Field);
 }
 
-FName FCSGeneratedClassBuilder::GetFieldName() const
+FString UCSGeneratedClassBuilder::GetFieldName(const TSharedPtr<FCSManagedTypeInfo>& ManagedTypeInfo) const
 {
 	// Blueprint classes have a _C suffix
-	FString FieldName = TCSGeneratedTypeBuilder<FCSClassMetaData, UCSClass>::GetFieldName().ToString();
+	FString FieldName = Super::GetFieldName(ManagedTypeInfo);
 	FieldName += TEXT("_C");
-	
 	return *FieldName;
 }
 
-void FCSGeneratedClassBuilder::ManagedObjectConstructor(const FObjectInitializer& ObjectInitializer)
+UClass* UCSGeneratedClassBuilder::GetFieldType() const
 {
-	UCSClass* ManagedClass = GetFirstManagedClass(ObjectInitializer.GetClass());
+	return UCSClass::StaticClass();
+}
+
+void UCSGeneratedClassBuilder::ManagedObjectConstructor(const FObjectInitializer& ObjectInitializer)
+{
+	UCSClass* FirstManagedClass = FCSClassUtilities::GetFirstManagedClass(ObjectInitializer.GetClass());
+	UClass* FirstNativeClass = FCSClassUtilities::GetFirstNativeClass(FirstManagedClass);
 	
 	//Execute the native class' constructor first.
-	UClass* NativeClass = GetFirstNativeClass(ObjectInitializer.GetClass());
-	NativeClass->ClassConstructor(ObjectInitializer);
+	FirstNativeClass->ClassConstructor(ObjectInitializer);
 
-	// Initialize properties that are not zero initialized such as FText.
-	for (TFieldIterator<FProperty> PropertyIt(ManagedClass); PropertyIt; ++PropertyIt)
+	// Initialize managed properties that are not zero initialized such as FText.
+	for (TFieldIterator<FProperty> PropertyIt(FirstManagedClass); PropertyIt; ++PropertyIt)
 	{
 		FProperty* Property = *PropertyIt;
-		if (!IsManagedType(Property->GetOwnerClass()))
+
+		if (!FCSClassUtilities::IsManagedClass(Property->GetOwnerClass()))
 		{
+			// We don't want to initialize properties that are not from a managed class
 			break;
 		}
-
-		if (Property->HasAllPropertyFlags(CPF_ZeroConstructor))
+		
+		if (Property->HasAnyPropertyFlags(CPF_ZeroConstructor))
 		{
 			continue;
 		}
@@ -181,22 +167,31 @@ void FCSGeneratedClassBuilder::ManagedObjectConstructor(const FObjectInitializer
 		Property->InitializeValue_InContainer(ObjectInitializer.GetObj());
 	}
 
-	TSharedPtr<FCSAssembly> OwningAssembly = ManagedClass->GetOwningAssembly();
-	OwningAssembly->CreateManagedObject(ObjectInitializer.GetObj());
+	UCSAssembly* Assembly = FirstManagedClass->GetManagedTypeInfo<FCSClassInfo>()->GetOwningAssembly();
+	Assembly->CreateManagedObject(ObjectInitializer.GetObj());
 }
 
-void FCSGeneratedClassBuilder::SetupDefaultTickSettings(UObject* DefaultObject, const UClass* Class)
+void UCSGeneratedClassBuilder::SetupDefaultTickSettings(UObject* DefaultObject, const UClass* Class)
 {
 	FTickFunction* TickFunction;
+	FTickFunction* ParentTickFunction;
 	if (AActor* Actor = Cast<AActor>(DefaultObject))
 	{
 		TickFunction = &Actor->PrimaryActorTick;
+		ParentTickFunction = &Class->GetSuperClass()->GetDefaultObject<AActor>()->PrimaryActorTick;
 	}
-	else if (UActorComponent* ActorComponent = Cast<UActorComponent>(DefaultObject))
+	else if (UActorComponent* Component = Cast<UActorComponent>(DefaultObject))
 	{
-		TickFunction = &ActorComponent->PrimaryComponentTick;
+		TickFunction = &Component->PrimaryComponentTick;
+		ParentTickFunction = &Class->GetSuperClass()->GetDefaultObject<UActorComponent>()->PrimaryComponentTick;
 	}
 	else
+	{
+		return;
+	}
+	
+	TickFunction->bCanEverTick = ParentTickFunction->bCanEverTick;
+	if (TickFunction->bCanEverTick)
 	{
 		return;
 	}
@@ -218,7 +213,7 @@ void FCSGeneratedClassBuilder::SetupDefaultTickSettings(UObject* DefaultObject, 
 	TickFunction->bStartWithTickEnabled = bCanTick;
 }
 
-void FCSGeneratedClassBuilder::ImplementInterfaces(UClass* ManagedClass, const TArray<FCSTypeReferenceMetaData>& Interfaces)
+void UCSGeneratedClassBuilder::ImplementInterfaces(UClass* ManagedClass, const TArray<FCSTypeReferenceMetaData>& Interfaces)
 {
 	for (const FCSTypeReferenceMetaData& InterfaceData : Interfaces)
 	{
@@ -239,19 +234,28 @@ void FCSGeneratedClassBuilder::ImplementInterfaces(UClass* ManagedClass, const T
 	}
 }
 
-void FCSGeneratedClassBuilder::TryRegisterSubsystem(UClass* ManagedClass)
+void UCSGeneratedClassBuilder::TryRegisterDynamicSubsystem(UClass* ManagedClass)
 {
-	if (ManagedClass->IsChildOf<UEngineSubsystem>()
-	#if WITH_EDITOR
-	|| ManagedClass->IsChildOf<UEditorSubsystem>()
-	#endif
-	)
+	if (!ManagedClass->IsChildOf<UDynamicSubsystem>())
 	{
-		FSubsystemCollectionBase::ActivateExternalSubsystem(ManagedClass);
+		return;
 	}
+
+	UCSManager::Get().AddDynamicSubsystemClass(ManagedClass);
 }
 
-void FCSGeneratedClassBuilder::SetConfigName(UClass* ManagedClass, const TSharedPtr<const FCSClassMetaData>& TypeMetaData)
+void UCSGeneratedClassBuilder::TryUnregisterDynamicSubsystem(UClass* ManagedClass)
+{
+	if (!ManagedClass->IsChildOf<UDynamicSubsystem>())
+	{
+		return;
+	}
+
+	// Remove lingering subsystems from hot reload.
+	FSubsystemCollectionBase::DeactivateExternalSubsystem(ManagedClass);
+}
+
+void UCSGeneratedClassBuilder::SetConfigName(UClass* ManagedClass, const TSharedPtr<const FCSClassMetaData>& TypeMetaData)
 {
 	if (TypeMetaData->ClassConfigName.IsNone())
 	{
@@ -261,47 +265,4 @@ void FCSGeneratedClassBuilder::SetConfigName(UClass* ManagedClass, const TShared
 	{
 		ManagedClass->ClassConfigName = TypeMetaData->ClassConfigName;
 	}
-}
-
-UCSClass* FCSGeneratedClassBuilder::GetFirstManagedClass(UClass* Class)
-{
-	if (Class->HasAnyClassFlags(CLASS_Native))
-	{
-		return nullptr;
-	}
-	
-	while (Class && !IsManagedType(Class))
-	{
-		Class = Class->GetSuperClass();
-	}
-	
-	return Cast<UCSClass>(Class);
-}
-
-UClass* FCSGeneratedClassBuilder::GetFirstNativeClass(UClass* Class)
-{
-	while (!Class->HasAnyClassFlags(CLASS_Native) || IsManagedType(Class))
-	{
-		Class = Class->GetSuperClass();
-	}
-	return Class;
-}
-
-UClass* FCSGeneratedClassBuilder::GetFirstNonBlueprintClass(UClass* Class)
-{
-	while (Class->HasAnyClassFlags(CLASS_CompiledFromBlueprint) && !IsManagedType(Class))
-	{
-		Class = Class->GetSuperClass();
-	}
-	return Class;
-}
-
-bool FCSGeneratedClassBuilder::IsManagedType(const UClass* Class)
-{
-	return Class->GetClass() == UCSClass::StaticClass();
-}
-
-bool FCSGeneratedClassBuilder::IsSkeletonType(const UClass* Class)
-{
-	return Class->GetClass() == UCSSkeletonClass::StaticClass();
 }

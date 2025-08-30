@@ -2,6 +2,7 @@
 using Mono.Cecil.Cil;
 using Mono.Cecil.Rocks;
 using UnrealSharpWeaver.TypeProcessors;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.MetaData;
 
@@ -11,24 +12,26 @@ public class FunctionMetaData : BaseMetaData
     public PropertyMetaData? ReturnValue { get; set; }
     public EFunctionFlags FunctionFlags { get; set; }
     
-    const EFunctionFlags RpcFlags = EFunctionFlags.NetServer | EFunctionFlags.NetClient | EFunctionFlags.NetMulticast;
-    
     // Non-serialized for JSON
     public readonly MethodDefinition MethodDef;
     public FunctionRewriteInfo RewriteInfo;
-    public FieldDefinition FunctionPointerField;
-    public bool IsBlueprintEvent => WeaverHelper.HasAnyFlags(FunctionFlags, EFunctionFlags.BlueprintNativeEvent);
+    public FieldDefinition? FunctionPointerField;
+    public bool IsBlueprintEvent => FunctionFlags.HasAnyFlags(EFunctionFlags.BlueprintNativeEvent);
     public bool HasParameters => Parameters.Length > 0 || HasReturnValue;
     public bool HasReturnValue => ReturnValue != null;
-    public bool IsRpc => WeaverHelper.HasAnyFlags(FunctionFlags, RpcFlags);
+    public bool IsRpc => FunctionFlags.HasAnyFlags(Utilities.MethodUtilities.RpcFlags);
+    public bool HasOutParams => FunctionFlags.HasAnyFlags(EFunctionFlags.HasOutParms);
     private bool _shouldBeRemoved;
     // End non-serialized
 
     private const string CallInEditorName = "CallInEditor";
 
-    public FunctionMetaData(MethodDefinition method, bool onlyCollectMetaData = false) : base(method, WeaverHelper.UFunctionAttribute)
+    public FunctionMetaData(MethodDefinition method, bool onlyCollectMetaData = false, EFunctionFlags functionFlags = EFunctionFlags.None) 
+        : base(method, Utilities.MethodUtilities.UFunctionAttribute)
     {
         MethodDef = method;
+        FunctionFlags = functionFlags;
+        
         bool hasOutParams = false;
         
         if (!method.ReturnsVoid())
@@ -38,15 +41,15 @@ public class FunctionMetaData : BaseMetaData
             {
                 ReturnValue = PropertyMetaData.FromTypeReference(method.ReturnType, "ReturnValue", ParameterType.ReturnValue);
             }
-            catch (InvalidPropertyException e)
+            catch (InvalidPropertyException)
             {
-                throw new InvalidUnrealFunctionException(method, $"'{method.ReturnType.FullName}' is invalid for unreal function return value.", e);
+                throw new InvalidUnrealFunctionException(method, $"'{method.ReturnType.FullName}' is invalid for unreal function return value.");
             }
         }
 
         if (BaseAttribute != null)
         {
-            CustomAttributeArgument? callInEditor = WeaverHelper.FindAttributeField(BaseAttribute, CallInEditorName);
+            CustomAttributeArgument? callInEditor = BaseAttribute.FindAttributeField(CallInEditorName);
             if (callInEditor.HasValue)
             {
                 TryAddMetaData(CallInEditorName, (bool) callInEditor.Value.Value);
@@ -71,7 +74,7 @@ public class FunctionMetaData : BaseMetaData
                 modifier = ParameterType.Ref;
             }
 
-            Parameters[i] = PropertyMetaData.FromTypeReference(paramType, param.Name, modifier);
+            Parameters[i] = PropertyMetaData.FromTypeReference(paramType, param.Name, modifier, param);
 
             if (param.HasConstant)
             {
@@ -84,54 +87,12 @@ public class FunctionMetaData : BaseMetaData
             }
         }
         
-        EFunctionFlags flags = (EFunctionFlags) GetFlags(method, "FunctionFlagsMapAttribute");
-
+        FunctionFlags |= MethodDef.GetFunctionFlags();
+        
         if (hasOutParams)
         {
-            flags |= EFunctionFlags.HasOutParms;
+            FunctionFlags |= EFunctionFlags.HasOutParms;
         }
-
-        if (method.IsPublic)
-        {
-            flags |= EFunctionFlags.Public;
-        }
-        else if (method.IsFamily)
-        {
-            flags |= EFunctionFlags.Protected;
-        }
-        else
-        {
-            flags |= EFunctionFlags.Private;
-        }
-
-        if (method.IsStatic)
-        {
-            flags |= EFunctionFlags.Static;
-        }
-        
-        if (WeaverHelper.HasAnyFlags(flags, RpcFlags))
-        {
-            flags |= EFunctionFlags.Net;
-            
-            if (!method.ReturnsVoid())
-            {
-                throw new InvalidUnrealFunctionException(method, "RPCs can't have return values.");
-            }
-            
-            if (flags.HasFlag(EFunctionFlags.BlueprintNativeEvent))
-            {
-                throw new InvalidUnrealFunctionException(method, "BlueprintEvents methods cannot be replicated!");
-            }
-        }
-        
-        // This represents both BlueprintNativeEvent and BlueprintImplementableEvent
-        if (flags.HasFlag(EFunctionFlags.BlueprintNativeEvent))
-        {
-            flags |= EFunctionFlags.Event;
-        }
-        
-        // Native is needed to bind the function pointer of the UFunction to our own invoke in UE.
-        FunctionFlags = flags | EFunctionFlags.Native;
         
         if (onlyCollectMetaData)
         {
@@ -141,19 +102,19 @@ public class FunctionMetaData : BaseMetaData
         RewriteFunction();
     }
     
-    public void RewriteFunction()
+    public void RewriteFunction(bool forceOverwriteBody = false)
     {
         TypeDefinition baseType = MethodDef.GetOriginalBaseMethod().DeclaringType;
         if (baseType == MethodDef.DeclaringType)
         {
             RewriteInfo = new FunctionRewriteInfo(this);
-            FunctionProcessor.PrepareFunctionForRewrite(this, MethodDef.DeclaringType);
+            FunctionProcessor.PrepareFunctionForRewrite(this, MethodDef.DeclaringType, forceOverwriteBody);
         }
         else
         {
             EFunctionFlags flags = GetFunctionFlags(MethodDef.GetOriginalBaseMethod());
-            if (WeaverHelper.HasAnyFlags(flags, EFunctionFlags.BlueprintCallable) 
-                && !WeaverHelper.HasAnyFlags(flags, EFunctionFlags.BlueprintNativeEvent))
+            if (flags.HasAnyFlags(EFunctionFlags.BlueprintCallable) 
+                && !flags.HasAnyFlags(EFunctionFlags.BlueprintNativeEvent))
             {
                 return;
             }
@@ -183,7 +144,7 @@ public class FunctionMetaData : BaseMetaData
             return false;
         }
 
-        CustomAttribute? functionAttribute = WeaverHelper.GetUFunction(method);
+        CustomAttribute? functionAttribute = method.GetUFunction();
         if (functionAttribute == null)
         {
             return false;
@@ -208,7 +169,7 @@ public class FunctionMetaData : BaseMetaData
         MethodDefinition baseMethod = method.GetOriginalBaseMethod();
         if (baseMethod != method && baseMethod.HasCustomAttributes)
         {
-            return WeaverHelper.IsUFunction(baseMethod);
+            return baseMethod.IsUFunction();
         }
 
         return false;
@@ -242,43 +203,49 @@ public class FunctionMetaData : BaseMetaData
 
     public static bool IsInterfaceFunction(MethodDefinition method)
     {
+        return TryGetInterfaceFunction(method) != null;
+    }
+    
+    public static MethodDefinition? TryGetInterfaceFunction(MethodDefinition method)
+    {
         foreach (var typeInterface in method.DeclaringType.Interfaces)
         {
             var interfaceType = typeInterface.InterfaceType.Resolve();
             
-            if (!WeaverHelper.IsUInterface(interfaceType))
+            if (!interfaceType.IsUInterface())
             {
                 continue; 
             }
 
-            foreach (var interfaceMethod in interfaceType.Methods)
+            foreach (MethodDefinition? interfaceMethod in interfaceType.Methods)
             {
                 if (interfaceMethod.Name == method.Name)
                 {
-                    return true;
+                    return interfaceMethod;
                 }
             }
         }
-        return false;
+        
+        return null;
     }
     
     public static bool IsBlueprintCallable(MethodDefinition method)
     {
         EFunctionFlags flags = GetFunctionFlags(method);
-        return WeaverHelper.HasAnyFlags(flags, EFunctionFlags.BlueprintCallable);
+        return flags.HasAnyFlags(EFunctionFlags.BlueprintCallable);
     }
     
     public void EmitFunctionPointers(ILProcessor processor, Instruction loadTypeField, Instruction setFunctionPointer)
     {
         processor.Append(loadTypeField);
         processor.Emit(OpCodes.Ldstr, Name);
-        processor.Emit(OpCodes.Call, WeaverHelper.GetNativeFunctionFromClassAndNameMethod);
+        processor.Emit(OpCodes.Call, WeaverImporter.Instance.GetNativeFunctionFromClassAndNameMethod);
         processor.Append(setFunctionPointer);
     }
     
     public void EmitFunctionParamOffsets(ILProcessor processor, Instruction loadFunctionPointer)
     {
-        foreach (var paramRewriteInfo in RewriteInfo.FunctionParams)
+        foreach (FunctionParamRewriteInfo paramRewriteInfo in RewriteInfo.FunctionParams)
         {
             FieldDefinition? offsetField = paramRewriteInfo.OffsetField;
             if (offsetField == null)
@@ -290,7 +257,7 @@ public class FunctionMetaData : BaseMetaData
                 
             processor.Append(loadFunctionPointer);
             processor.Emit(OpCodes.Ldstr, param.Name);
-            processor.Emit(OpCodes.Call, WeaverHelper.GetPropertyOffsetFromNameMethod);
+            processor.Emit(OpCodes.Call, WeaverImporter.Instance.GetPropertyOffsetFromNameMethod);
             processor.Emit(OpCodes.Stsfld, offsetField);
         }
     }
@@ -303,7 +270,7 @@ public class FunctionMetaData : BaseMetaData
         }
 
         processor.Append(loadFunctionPointer);
-        processor.Emit(OpCodes.Call, WeaverHelper.GetNativeFunctionParamsSizeMethod);
+        processor.Emit(OpCodes.Call, WeaverImporter.Instance.GetNativeFunctionParamsSizeMethod);
         processor.Emit(OpCodes.Stsfld, RewriteInfo.FunctionParamSizeField);
     }
     
@@ -319,7 +286,7 @@ public class FunctionMetaData : BaseMetaData
 
             processor.Append(loadFunctionPointer);
             processor.Emit(OpCodes.Ldstr, paramRewriteInfo.PropertyMetaData.Name);
-            processor.Emit(OpCodes.Call, WeaverHelper.GetNativePropertyFromNameMethod);
+            processor.Emit(OpCodes.Call, WeaverImporter.Instance.GetNativePropertyFromNameMethod);
             processor.Emit(OpCodes.Stsfld, nativePropertyField);
         }
     }

@@ -1,4 +1,5 @@
 ﻿using System.Collections;
+using UnrealSharp.Core.Marshallers;
 using UnrealSharp.Interop.Properties;
 
 namespace UnrealSharp;
@@ -308,7 +309,7 @@ public abstract class TSetBase<T> : IEnumerable<T>
 
         public T Current => set.Get(_index);
 
-        object IEnumerator.Current => Current;
+        object? IEnumerator.Current => Current;
 
         public void Dispose()
         {

@@ -9,14 +9,20 @@
         <Nullable>enable</Nullable>
         <OutputPath>../../../Binaries/Managed</OutputPath>
         <GenerateDocumentationFile>true</GenerateDocumentationFile>
-	    <NoWarn>$(NoWarn);1570;0649;0169;0108;0109;CS1587;CS1591</NoWarn>
+	      <NoWarn>$(NoWarn);1570;0649;0169;0108;0109;CS1587;CS1591;CS0414;CS8500</NoWarn>
     </PropertyGroup>
 
 	<PropertyGroup>
-		<DefineConstants Condition="'$(DefineAdditionalConstants)' != ''">$(DefineConstants);$(DefineAdditionalConstants)</DefineConstants>
+        <DefineConstants>WITH_EDITOR</DefineConstants>
+        <DefineConstants Condition="'$(DisableWithEditor)' == 'true'">$(DefineConstants.Replace('WITH_EDITOR;', '').Replace('WITH_EDITOR', ''))</DefineConstants>
+        <DefineConstants Condition="'$(DefineAdditionalConstants)' != ''">$(DefineConstants);$(DefineAdditionalConstants)</DefineConstants>
 	</PropertyGroup>
 
     <ItemGroup>
+        <ProjectReference Include="..\UnrealSharp.Binds\UnrealSharp.Binds.csproj" />
+        <ProjectReference Include="..\UnrealSharp.Core\UnrealSharp.Core.csproj" />
+        <ProjectReference Include="..\UnrealSharp.Log\UnrealSharp.Log.csproj" />
+        
         <ProjectReference Include="..\UnrealSharp.SourceGenerators\UnrealSharp.SourceGenerators.csproj">
             <OutputItemType>Analyzer</OutputItemType>
 			<ReferenceOutputAssembly>false</ReferenceOutputAssembly>

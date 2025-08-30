@@ -4,6 +4,7 @@
 #include "CSUnrealSharpSettings.h"
 #include "TypeGenerator/CSClass.h"
 #include "TypeGenerator/CSSkeletonClass.h"
+#include "TypeGenerator/Register/TypeInfo/CSClassInfo.h"
 
 #if ENGINE_MINOR_VERSION >= 4
 #include "Blueprint/BlueprintExceptionInfo.h"
@@ -31,64 +32,66 @@ void UCSFunctionBase::Bind()
 	}
 }
 
-void UCSFunctionBase::TryUpdateMethodHandle()
+bool UCSFunctionBase::TryUpdateMethodHandle()
 {
 	// Ignore delegate signatures and classes that are not the generated class.
 	// The Blueprint skeleton class is an example of a class that is not the generated class, but still has managed functions.
-	if (MethodHandle.IsValid() || HasAllFunctionFlags(FUNC_Delegate) || !IsOwnedByGeneratedClass())
+	if (HasValidMethodHandle() || !IsOwnedByManagedClass() || GetOwnerClass()->HasAllClassFlags(CLASS_Interface))
+	{
+		return true;
+	}
+	
+	UCSClass* ManagedClass = static_cast<UCSClass*>(GetOwnerClass());
+	UCSAssembly* Assembly = ManagedClass->GetOwningAssembly();
+	
+	const FString InvokeMethodName = FString::Printf(TEXT("Invoke_%s"), *GetName());
+	TSharedPtr<FCSClassInfo> ClassInfo = ManagedClass->GetManagedTypeInfo<FCSClassInfo>();
+	TSharedPtr<FGCHandle> TypeHandle = ClassInfo->GetManagedTypeHandle();
+	
+	MethodHandle = Assembly->GetManagedMethod(TypeHandle, InvokeMethodName);
+	return MethodHandle.IsValid();
+}
+
+bool UCSFunctionBase::IsOwnedByManagedClass() const
+{
+#if WITH_EDITOR
+	return FCSClassUtilities::IsManagedClass(GetOwnerClass());
+#else
+		return true;
+#endif
+}
+
+void UCSFunctionBase::InvokeManagedMethod(UObject* ObjectToInvokeOn, FFrame& Stack, RESULT_DECL)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(UCSFunctionBase::InvokeManagedMethod);
+	
+	Stack.Code += !!Stack.Code;
+	UCSManager::Get().SetCurrentWorldContext(Stack.Object);
+	UCSFunctionBase* ManagedFunction = static_cast<UCSFunctionBase*>(Stack.CurrentNativeFunction);
+	
+#if WITH_EDITOR
+	// Full reload causes the method pointers to become invalid, lazy rebind them, if needed.
+	if (!ManagedFunction->HasValidMethodHandle() && !ManagedFunction->TryUpdateMethodHandle())
+	{
+		return;
+	}
+#endif
+
+	FGCHandle ManagedObjectHandle = UCSManager::Get().FindManagedObject(ObjectToInvokeOn);
+	
+	FString ExceptionMessage;
+	if (!FCSManagedCallbacks::ManagedCallbacks.InvokeManagedMethod(ManagedObjectHandle.GetPointer(),
+		ManagedFunction->MethodHandle->GetPointer(),
+		Stack.Locals,
+		RESULT_PARAM,
+		&ExceptionMessage))
 	{
 		return;
 	}
 	
-	UCSClass* ManagedClass = GetOwningManagedClass();
-	TSharedPtr<FCSAssembly> Assembly = ManagedClass->GetOwningAssembly();
-	
-	const FString InvokeMethodName = FString::Printf(TEXT("Invoke_%s"), *GetName());
-	MethodHandle = Assembly->GetManagedMethod(ManagedClass, InvokeMethodName);
-	check(MethodHandle.IsValid());
-}
-
-bool UCSFunctionBase::InvokeManagedEvent(UObject* ObjectToInvokeOn, FFrame& Stack, UCSFunctionBase* Function, uint8* ArgumentBuffer, RESULT_DECL)
-{
-	UCSManager& Manager = UCSManager::Get();
-	Manager.SetCurrentWorldContext(ObjectToInvokeOn);
-	
-	if (Stack.Code)
-	{
-		++Stack.Code;
-	}
-	
-	FGCHandle ManagedObjectHandle = Manager.FindManagedObject(ObjectToInvokeOn);
-
-#if WITH_EDITOR
-	if (!Function->MethodHandle.IsValid())
-	{
-		// Lazy load the method ptr in editor. Gets null during hot reload.
-		Function->TryUpdateMethodHandle();
-	}
-#endif
-	
-	FString ExceptionMessage;
-	const bool bSuccess = Function->MethodHandle.Invoke(ManagedObjectHandle, ArgumentBuffer, RESULT_PARAM, ExceptionMessage);
-	
-	if (!bSuccess)
-	{
-		const UCSUnrealSharpSettings* Settings = GetDefault<UCSUnrealSharpSettings>();
-		EBlueprintExceptionType::Type ExceptionType = Settings->bCrashOnException ? EBlueprintExceptionType::FatalError : EBlueprintExceptionType::NonFatalError;
+	const UCSUnrealSharpSettings* Settings = GetDefault<UCSUnrealSharpSettings>();
+	EBlueprintExceptionType::Type ExceptionType = Settings->bCrashOnException ? EBlueprintExceptionType::FatalError : EBlueprintExceptionType::NonFatalError;
 		
-		const FBlueprintExceptionInfo ExceptionInfo(ExceptionType, FText::FromString(ExceptionMessage));
-		FBlueprintCoreDelegates::ThrowScriptException(ObjectToInvokeOn, Stack, ExceptionInfo);
-	}
-	
-	return bSuccess;
-}
-
-UCSClass* UCSFunctionBase::GetOwningManagedClass() const
-{
-	return Cast<UCSClass>(GetOwnerClass());
-}
-
-bool UCSFunctionBase::IsOwnedByGeneratedClass() const
-{
-	return GetOwningManagedClass() != nullptr;
+	const FBlueprintExceptionInfo ExceptionInfo(ExceptionType, FText::FromString(ExceptionMessage));
+	FBlueprintCoreDelegates::ThrowScriptException(ObjectToInvokeOn, Stack, ExceptionInfo);
 }

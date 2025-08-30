@@ -1,135 +1,131 @@
-﻿using System.Reflection;
-using System.Runtime.Loader;
-using UnrealSharp.Logging;
+﻿using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace UnrealSharp.Plugins;
 
 public static class PluginLoader
 {
-    public static readonly List<Assembly> SharedAssemblies = [];
-    public static readonly List<PluginLoadContext> NonCollectibleLoadContexts = [];
+    public static readonly List<Plugin> LoadedPlugins = [];
 
-    private static readonly List<Plugin> _loadedPlugins = [];
-    public static IReadOnlyList<Plugin> LoadedPlugins => _loadedPlugins;
-
-    public static WeakReference? LoadPlugin(string assemblyPath, bool isCollectible)
+    public static Assembly? LoadPlugin(string assemblyPath, bool isCollectible)
     {
         try
         {
-            var assemblyName = new AssemblyName(Path.GetFileNameWithoutExtension(assemblyPath));
+            AssemblyName assemblyName = new AssemblyName(Path.GetFileNameWithoutExtension(assemblyPath));
 
-            foreach (var loadedPlugin in _loadedPlugins)
+            foreach (Plugin loadedPlugin in LoadedPlugins)
             {
-                if (!loadedPlugin.IsAssemblyAlive) continue;
-                if (loadedPlugin.WeakRefAssembly?.Target is not Assembly assembly) continue;
-
-                if (assembly.GetName() != assemblyName) continue;
-
-                LogUnrealSharp.Log($"Plugin {assemblyName} is already loaded.");
-                return loadedPlugin.WeakRefAssembly;
-            }
-
-            var assemblyResolver = AssemblyResolver.CreateSimpleAssemblyResolver(assemblyPath);
-            var pluginLoadContext = new PluginLoadContext(assemblyResolver, isCollectible);
-            var weakRefPluginLoadContext = new WeakReference(pluginLoadContext);
-
-            var plugin = new Plugin(assemblyName, weakRefPluginLoadContext, assemblyPath);
-  
-            if (plugin.Load())
-            {
-                _loadedPlugins.Add(plugin);
-                
-                if (!isCollectible)
+                if (!loadedPlugin.IsLoadContextAlive)
                 {
-                    NonCollectibleLoadContexts.Add(pluginLoadContext);
+                    continue;
+                }
+                
+                if (loadedPlugin.WeakRefAssembly?.Target is not Assembly assembly)
+                {
+                    continue;
                 }
 
-                LogUnrealSharp.Log($"Successfully loaded plugin: {assemblyName}");
-                return plugin.WeakRefAssembly;
-            }
-            else
-            {
-                LogUnrealSharp.LogError($"Failed to load plugin: {assemblyName}");
-            }
+                if (assembly.GetName() != assemblyName)
+                {
+                    continue;
+                }
 
-            return default;
+                LogUnrealSharpPlugins.Log($"Plugin {assemblyName} is already loaded.");
+                return assembly;
+            }
+            
+            Plugin plugin = new Plugin(assemblyName, isCollectible, assemblyPath);
+            if (plugin.Load() && plugin.WeakRefAssembly != null && plugin.WeakRefAssembly.Target is Assembly loadedAssembly)
+            {
+                LoadedPlugins.Add(plugin);
+                LogUnrealSharpPlugins.Log($"Successfully loaded plugin: {assemblyName}");
+                return loadedAssembly;
+            }
+            
+            throw new InvalidOperationException($"Failed to load plugin: {assemblyName}");
         }
         catch (Exception ex)
         {
-            LogUnrealSharp.LogError($"An error occurred while loading the plugin: {ex.Message}");
+            LogUnrealSharpPlugins.LogError($"An error occurred while loading the plugin: {ex.Message}");
         }
 
-        return default;
+        return null;
+    }
+    
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference? RemovePlugin(string assemblyName)
+    {
+        foreach (Plugin loadedPlugin in LoadedPlugins)
+        {
+            // Trying to resolve the weakptr to the assembly here will cause unload issues, so we compare names instead
+            if (!loadedPlugin.IsLoadContextAlive || loadedPlugin.AssemblyName.Name != assemblyName)
+            {
+                continue;
+            }
+            
+            loadedPlugin.Unload();
+            LoadedPlugins.Remove(loadedPlugin);
+            return loadedPlugin.WeakRefLoadContext;
+        }
+        
+        return null;
     }
 
     public static bool UnloadPlugin(string assemblyPath)
     {
         string assemblyName = Path.GetFileNameWithoutExtension(assemblyPath);
-
-        Plugin? pluginToUnload = null;
-        foreach (Plugin loadedPlugin in _loadedPlugins)
+        WeakReference? assemblyLoadContext = RemovePlugin(assemblyName);
+        
+        if (assemblyLoadContext == null)
         {
-            // Trying to resolve the weakptr to the assembly here will cause unload issues, so we compare names instead
-            if (!loadedPlugin.IsAssemblyAlive || loadedPlugin.AssemblyName.Name != assemblyName)
-            {
-                continue;
-            }
-            
-            pluginToUnload = loadedPlugin;
-            break;
-        }
-
-        if (pluginToUnload == null)
-        {
-            return false;
+            LogUnrealSharpPlugins.Log($"Plugin {assemblyName} is not loaded or already unloaded.");
+            return true;
         }
         
         try
         {
-            LogUnrealSharp.Log($"Unloading plugin {assemblyName}...");
-            pluginToUnload.Unload();
+            LogUnrealSharpPlugins.Log($"Unloading plugin {assemblyName}...");
 
             int startTimeMs = Environment.TickCount;
             bool takingTooLong = false;
 
-            while (pluginToUnload.IsAssemblyAlive && pluginToUnload.IsLoadContextAlive)
+            while (assemblyLoadContext.IsAlive)
             {
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced);
                 GC.WaitForPendingFinalizers();
 
-                if (!pluginToUnload.IsAssemblyAlive && !pluginToUnload.IsLoadContextAlive)
+                if (!assemblyLoadContext.IsAlive)
                 {
                     break;
                 }
 
                 int elapsedTimeMs = Environment.TickCount - startTimeMs;
-
+                
                 if (!takingTooLong && elapsedTimeMs >= 200)
                 {
                     takingTooLong = true;
-                    LogUnrealSharp.LogError("Unloading assembly is taking longer than expected...");
+                    LogUnrealSharpPlugins.LogError($"Unloading {assemblyName} is taking longer than expected...");
                 }
                 else if (elapsedTimeMs >= 1000)
                 {
-                    throw new InvalidOperationException("Failed to unload assemblies. Possible causes: Strong GC handles, running threads, etc.");
+                    throw new InvalidOperationException($"Failed to unload {assemblyName}. Possible causes: Strong GC handles, running threads, etc.");
                 }
             }
 
-            _loadedPlugins.Remove(pluginToUnload);
-
-            LogUnrealSharp.Log($"{assemblyName} unloaded successfully!");
+            LogUnrealSharpPlugins.Log($"{assemblyName} unloaded successfully!");
             return true;
         }
         catch (Exception e)
         {
-            LogUnrealSharp.LogError($"An error occurred while unloading the plugin: {e.Message}");
+            LogUnrealSharpPlugins.LogError($"An error occurred while unloading the plugin: {e.Message}");
             return false;
         }
     }
     
     public static Plugin? FindPluginByName(string assemblyName)
     {
-        foreach (Plugin loadedPlugin in _loadedPlugins)
+        foreach (Plugin loadedPlugin in LoadedPlugins)
         {
             if (loadedPlugin.AssemblyName.Name == assemblyName)
             {

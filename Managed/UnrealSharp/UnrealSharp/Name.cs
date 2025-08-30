@@ -1,14 +1,15 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 using UnrealSharp.Attributes;
+using UnrealSharp.Core;
 using UnrealSharp.Interop;
 
 namespace UnrealSharp;
 
-[UStruct, StructLayout(LayoutKind.Sequential), BlittableType]
+[UStruct, StructLayout(LayoutKind.Sequential)]
 public struct FName : IEquatable<FName>, IComparable<FName>
 {
-#if PACKAGE
+#if !WITH_EDITOR
     private uint ComparisonIndex;
     private uint Number;
 #else
@@ -25,7 +26,7 @@ public struct FName : IEquatable<FName>, IComparable<FName>
         {
             fixed (char* stringPtr = name)
             {
-                FNameExporter.CallStringToName(ref this, (IntPtr) stringPtr);
+                FNameExporter.CallStringToName(ref this, stringPtr);
             }
         }
     }
@@ -96,7 +97,7 @@ public struct FName : IEquatable<FName>, IComparable<FName>
         return this == other;
     }
     
-    public override bool Equals(object obj)
+    public override bool Equals(object? obj)
     {
         if (obj is FName name)
         {

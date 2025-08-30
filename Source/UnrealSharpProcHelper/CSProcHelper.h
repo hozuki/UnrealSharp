@@ -37,13 +37,11 @@ public:
 #endif
 	
 	static FString GetRuntimeConfigPath();
-	
+
 	static FString GetPluginAssembliesPath();
-	
+
 	static FString GetUnrealSharpPluginsPath();
-	static FString GetUnrealSharpCorePath();
-	
-	static FString GetGlueLibraryPath();
+
 	static FString GetUnrealSharpBuildToolPath();
 
 	// Path to the directory where we store the user's assembly after it has been processed by the weaver.
@@ -52,16 +50,17 @@ public:
 	// Path to file with UnrealSharp metadata
 	static FString GetUnrealSharpMetadataPath();
 
-	static void GetUserProjectNames(TArray<FString>& UserProjectNames);
+	// Gets the project names in the order they should be loaded.
+	static void GetProjectNamesByLoadOrder(TArray<FString>& UserProjectNames, bool bIncludeGlue = false);
 
-	//Path to all use assemblies in the Binaries/managed directory
-	static void GetAllUserAssemblyPaths(TArray<FString>& AssemblyPaths);
+	// Same as GetProjectNamesByLoadOrder, but returns the paths to the assemblies instead.
+	static void GetAssemblyPathsByLoadOrder(TArray<FString>& AssemblyPaths, bool bIncludeGlue = false);
 
-	// Path to all project directories in /Script
-	static void GetAllProjectPaths(TArray<FString>& ProjectPaths);
+	// Gets all the project paths in the /Scripts directory.
+	static void GetAllProjectPaths(TArray<FString>& ProjectPaths, bool bIncludeProjectGlue = false);
 
-	// Path to all assembly directories in /Binaries/Managed
-	static void GetAllAssemblyPaths(TArray<FString>& AssemblyPaths);
+    // Checks if the project at this path can actually be reloaded. This is mainly used to skip of Roslyn analyzers since we don't want to reload them.
+    static bool IsProjectReloadable(FStringView ProjectPath);
 
 #if WITH_EDITOR
 
@@ -83,10 +82,12 @@ public:
 	static FString GetGeneratedClassesDirectory();
 
 	// Path to the current project's script directory
-	static FString& GetScriptFolderDirectory();
+	static const FString& GetScriptFolderDirectory();
+
+    static const FString& GetPluginsDirectory();
 
 	// Path to the current project's glue directory
-	static FString& GetProjectGlueFolderPath();
+	static const FString& GetProjectGlueFolderPath();
 
 	// Get the name of the current managed version of the project
 	static FString GetUserManagedProjectName();
@@ -119,5 +120,5 @@ public:
 
 	// Path to the C# solution file.
 	static FString GetPathToSolution();
-	
+
 };

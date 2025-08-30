@@ -1,5 +1,12 @@
 ﻿#include "CSDefaultComponentMetaData.h"
 
+#include "UnrealSharpCore.h"
+
+bool FCSDefaultComponentMetaData::HasValidAttachment() const
+{
+	return AttachmentComponent != NAME_None;
+}
+
 void FCSDefaultComponentMetaData::SerializeFromJson(const TSharedPtr<FJsonObject>& JsonObject)
 {
 	FCSObjectMetaData::SerializeFromJson(JsonObject);
@@ -8,13 +15,33 @@ void FCSDefaultComponentMetaData::SerializeFromJson(const TSharedPtr<FJsonObject
 	FString AttachmentComponentStr;
 	if (JsonObject->TryGetStringField(TEXT("AttachmentComponent"), AttachmentComponentStr))
 	{
-		AttachmentComponent = *AttachmentComponentStr;
+		if (!AttachmentComponentStr.IsEmpty())
+		{
+			if (!IsRootComponent)
+			{
+				AttachmentComponent = *AttachmentComponentStr;
+			}
+			else
+			{
+				UE_LOG(LogUnrealSharp, Error, TEXT("Root component %s cannot have an attachment component!"), *AttachmentComponentStr);
+			}
+		}
 	}
 
 	FString AttachmentSocketStr;
 	if (JsonObject->TryGetStringField(TEXT("AttachmentSocket"), AttachmentSocketStr))
 	{
-		AttachmentSocket = *AttachmentSocketStr;
+		if (!AttachmentSocketStr.IsEmpty())
+		{
+			if (!IsRootComponent)
+			{
+				AttachmentSocket = *AttachmentSocketStr;
+			}
+			else
+			{
+				UE_LOG(LogUnrealSharp, Error, TEXT("Root component %s cannot have an attachment socket!"), *AttachmentSocketStr);
+			}
+		}
 	}
 }
 

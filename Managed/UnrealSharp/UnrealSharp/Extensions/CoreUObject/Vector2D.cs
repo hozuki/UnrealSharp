@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -7,6 +7,9 @@ namespace UnrealSharp.CoreUObject;
 
 public partial struct FVector2D
 {
+    public double X;
+    public double Y;
+    
     public FVector2D(double x, double y)
     {
         X = x;
@@ -14,6 +17,18 @@ public partial struct FVector2D
     }
     
     public FVector2D(FVector2D vec)
+    {
+        X = vec.X;
+        Y = vec.Y;
+    }
+    
+    public FVector2D(Vector2 vec)
+    {
+        X = vec.X;
+        Y = vec.Y;
+    }
+    
+    public FVector2D(FVector vec)
     {
         X = vec.X;
         Y = vec.Y;
@@ -57,7 +72,7 @@ public partial struct FVector2D
     /// <param name="obj">The Object to compare against.</param>
     /// <returns>True if the Object is equal to this FVector2D; False otherwise.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public override bool Equals(object obj)
+    public override bool Equals(object? obj)
     {
         return obj is FVector2D FVector2D && Equals(FVector2D);
     }
@@ -343,7 +358,7 @@ public partial struct FVector2D
     /// <returns>True if the other FVector2D is equal to this instance; False otherwise.</returns>
     public bool Equals(FVector2D other)
     {
-        return this.X == other.X && this.Y == other.Y;
+        return X == other.X && Y == other.Y;
     }
     
     /// <summary>

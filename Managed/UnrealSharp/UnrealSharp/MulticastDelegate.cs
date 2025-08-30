@@ -1,4 +1,6 @@
 ﻿using UnrealSharp.Attributes;
+using UnrealSharp.Core;
+using UnrealSharp.Core.Attributes;
 using UnrealSharp.CoreUObject;
 using UnrealSharp.Interop;
 
@@ -69,6 +71,6 @@ public abstract class MulticastDelegate<TDelegate> : DelegateBase<TDelegate> whe
 
     public override void Clear()
     {
-        FMulticastDelegatePropertyExporter.CallClearDelegate(NativeDelegate, NativeProperty);
+        FMulticastDelegatePropertyExporter.CallClearDelegate(NativeProperty, NativeDelegate);
     }
 }

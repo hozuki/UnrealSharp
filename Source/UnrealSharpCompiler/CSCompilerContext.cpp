@@ -2,6 +2,8 @@
 
 #include "BlueprintActionDatabase.h"
 #include "ISettingsModule.h"
+#include "BehaviorTree/Tasks/BTTask_BlueprintBase.h"
+#include "Blueprint/StateTreeTaskBlueprintBase.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "TypeGenerator/CSBlueprint.h"
@@ -16,6 +18,8 @@
 #include "TypeGenerator/Register/MetaData/CSClassMetaData.h"
 #include "TypeGenerator/Register/TypeInfo/CSClassInfo.h"
 #include "UnrealSharpEditor/CSUnrealSharpEditorSettings.h"
+#include "UnrealSharpUtilities/UnrealSharpUtils.h"
+#include "Utils/CSClassUtilities.h"
 
 FCSCompilerContext::FCSCompilerContext(UCSBlueprint* Blueprint, FCompilerResultsLog& InMessageLog, const FKismetCompilerOptions& InCompilerOptions):
 	FKismetCompilerContext(Blueprint, InMessageLog, InCompilerOptions)
@@ -25,20 +29,34 @@ FCSCompilerContext::FCSCompilerContext(UCSBlueprint* Blueprint, FCompilerResults
 
 void FCSCompilerContext::FinishCompilingClass(UClass* Class)
 {
-	// The skeleton class shouldn't be using the managed constructor
-	if (FCSGeneratedClassBuilder::IsManagedType(Class))
+	bool bIsSkeletonClass = FCSClassUtilities::IsSkeletonType(Class);
+	
+	if (!bIsSkeletonClass)
 	{
-		Class->ClassConstructor = &FCSGeneratedClassBuilder::ManagedObjectConstructor;
+		// The skeleton class shouldn't be using the managed constructor since it's not tied to an assembly
+		Class->ClassConstructor = &UCSGeneratedClassBuilder::ManagedObjectConstructor;
 	}
 
 	Super::FinishCompilingClass(Class);
 
-	TSharedPtr<FCSClassMetaData> TypeMetaData = GetClassInfo()->TypeMetaData;
+	TSharedPtr<FCSClassMetaData> TypeMetaData = GetClassInfo()->GetTypeMetaData<FCSClassMetaData>();
+
+	// Super call overrides the class flags, so we need to set after that
 	Class->ClassFlags |= TypeMetaData->ClassFlags;
 	
-	FCSGeneratedClassBuilder::SetConfigName(Class, TypeMetaData);
-	TryInitializeAsDeveloperSettings(Class);
+	if (NeedsToFakeNativeClass(Class) && !bIsSkeletonClass)
+	{
+		// There are systems in Unreal (BehaviorTree, StateTree) which uses the AssetRegistry to find BP classes, since our C# classes are not assets,
+		// we need to fake that they're native classes in editor in order to be able to find them. 
 
+		// The functions that are used to find classes are:
+		// FGraphNodeClassHelper::BuildClassGraph()
+		// FStateTreeNodeClassCache::CacheClasses()
+		Class->ClassFlags |= CLASS_Native;
+	}
+	
+	UCSGeneratedClassBuilder::SetConfigName(Class, TypeMetaData);
+	TryInitializeAsDeveloperSettings(Class);
 	ApplyMetaData();
 }
 
@@ -46,12 +64,12 @@ void FCSCompilerContext::OnPostCDOCompiled(const UObject::FPostCDOCompiledContex
 {
 	FKismetCompilerContext::OnPostCDOCompiled(Context);
 	
-	FCSGeneratedClassBuilder::SetupDefaultTickSettings(NewClass->GetDefaultObject(), NewClass);
+	UCSGeneratedClassBuilder::SetupDefaultTickSettings(NewClass->GetDefaultObject(), NewClass);
 	
 	UCSClass* Class = GetMainClass();
 	if (Class == NewClass)
 	{
-		FCSGeneratedClassBuilder::TryRegisterSubsystem(Class);
+		UCSGeneratedClassBuilder::TryRegisterDynamicSubsystem(Class);
 		
 		if (GEditor)
 		{
@@ -62,8 +80,8 @@ void FCSCompilerContext::OnPostCDOCompiled(const UObject::FPostCDOCompiledContex
 
 void FCSCompilerContext::CreateClassVariablesFromBlueprint()
 {
-	TSharedPtr<FCSharpClassInfo> ClassInfo = GetMainClass()->GetClassInfo();
-	const TArray<FCSPropertyMetaData>& Properties = ClassInfo->TypeMetaData->Properties;
+	TSharedPtr<FCSClassInfo> ClassInfo = GetMainClass()->GetManagedTypeInfo<FCSClassInfo>();
+	const TArray<FCSPropertyMetaData>& Properties = ClassInfo->GetTypeMetaData<FCSClassMetaData>()->Properties;
 
 	NewClass->PropertyGuids.Empty(Properties.Num());
 	TryValidateSimpleConstructionScript(ClassInfo);
@@ -71,15 +89,20 @@ void FCSCompilerContext::CreateClassVariablesFromBlueprint()
 	FCSPropertyFactory::CreateAndAssignProperties(NewClass, Properties, [this](const FProperty* NewProperty)
 	{
 		FName PropertyName = NewProperty->GetFName();
-		FGuid PropertyGuid = UCSPropertyGenerator::ConstructGUIDFromName(PropertyName);
+		FGuid PropertyGuid = FCSUnrealSharpUtils::ConstructGUIDFromName(PropertyName);
 		NewClass->PropertyGuids.Add(PropertyName, PropertyGuid);
 	});
+
+	// Create dummy variables for the blueprint.
+	// They should not get compiled, just there for metadata for different Unreal modules.
+	CreateDummyBlueprintVariables(Properties);
 }
 
 void FCSCompilerContext::CleanAndSanitizeClass(UBlueprintGeneratedClass* ClassToClean, UObject*& InOldCDO)
 {
 	FKismetCompilerContext::CleanAndSanitizeClass(ClassToClean, InOldCDO);
-
+	NewClass->FieldNotifies.Reset();
+	
 	TryDeinitializeAsDeveloperSettings(InOldCDO);
 
 	// Too late to generate functions in CreateFunctionList for child blueprints
@@ -100,13 +123,12 @@ void FCSCompilerContext::SpawnNewClass(const FString& NewClassName)
 
 void FCSCompilerContext::AddInterfacesFromBlueprint(UClass* Class)
 {
-	TSharedPtr<FCSClassMetaData> TypeMetaData = GetClassInfo()->TypeMetaData;
-	FCSGeneratedClassBuilder::ImplementInterfaces(Class, TypeMetaData->Interfaces);
+	UCSGeneratedClassBuilder::ImplementInterfaces(Class, GetTypeMetaData()->Interfaces);
 }
 
-void FCSCompilerContext::TryValidateSimpleConstructionScript(const TSharedPtr<const FCSharpClassInfo>& ClassInfo) const
+void FCSCompilerContext::TryValidateSimpleConstructionScript(const TSharedPtr<const FCSClassInfo>& ClassInfo) const
 {
-	const TArray<FCSPropertyMetaData>& Properties = ClassInfo->TypeMetaData->Properties;
+	const TArray<FCSPropertyMetaData>& Properties = GetTypeMetaData()->Properties;
 	FCSSimpleConstructionScriptBuilder::BuildSimpleConstructionScript(Blueprint->GeneratedClass, &Blueprint->SimpleConstructionScript, Properties);
 	
 	if (!Blueprint->SimpleConstructionScript)
@@ -145,8 +167,7 @@ void FCSCompilerContext::TryValidateSimpleConstructionScript(const TSharedPtr<co
 
 void FCSCompilerContext::GenerateFunctions() const
 {
-	UCSClass* MainClass = GetMainClass();
-	TSharedPtr<FCSClassMetaData> TypeMetaData = MainClass->GetClassInfo()->TypeMetaData;
+	TSharedPtr<const FCSClassMetaData> TypeMetaData = GetTypeMetaData();
 
 	if (TypeMetaData->VirtualFunctions.IsEmpty() && TypeMetaData->Functions.IsEmpty())
 	{
@@ -162,9 +183,14 @@ UCSClass* FCSCompilerContext::GetMainClass() const
 	return CastChecked<UCSClass>(Blueprint->GeneratedClass);
 }
 
-TSharedPtr<const FCSharpClassInfo> FCSCompilerContext::GetClassInfo() const
+TSharedPtr<const FCSClassInfo> FCSCompilerContext::GetClassInfo() const
 {
-	return GetMainClass()->GetClassInfo();
+	return GetMainClass()->GetManagedTypeInfo<FCSClassInfo>();
+}
+
+TSharedPtr<const FCSClassMetaData> FCSCompilerContext::GetTypeMetaData() const
+{
+	return GetClassInfo()->GetTypeMetaData<FCSClassMetaData>();
 }
 
 bool FCSCompilerContext::IsDeveloperSettings() const
@@ -204,8 +230,7 @@ void FCSCompilerContext::TryDeinitializeAsDeveloperSettings(UObject* Settings) c
 
 void FCSCompilerContext::ApplyMetaData()
 {
-	TSharedPtr<const FCSharpClassInfo> ClassInfo = GetClassInfo();
-	TSharedPtr<const FCSClassMetaData> TypeMetaData = ClassInfo->TypeMetaData;
+	TSharedPtr<const FCSClassMetaData> TypeMetaData = GetTypeMetaData();
 		
 	static FString DisplayNameKey = TEXT("DisplayName");
 	if (!NewClass->HasMetaData(*DisplayNameKey))
@@ -221,6 +246,44 @@ void FCSCompilerContext::ApplyMetaData()
 	}
 
 	FCSMetaDataUtils::ApplyMetaData(TypeMetaData->MetaData, NewClass);
+}
+
+bool FCSCompilerContext::NeedsToFakeNativeClass(UClass* Class)
+{
+	static TArray ParentClasses =
+	{
+		UBTTask_BlueprintBase::StaticClass(),
+		UStateTreeTaskBlueprintBase::StaticClass(),
+	};
+
+	for (UClass* ParentClass  : ParentClasses)
+	{
+		if (Class->IsChildOf(ParentClass))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void FCSCompilerContext::CreateDummyBlueprintVariables(const TArray<FCSPropertyMetaData>& Properties) const
+{
+	Blueprint->NewVariables.Empty(Properties.Num());
+
+	for (const FCSPropertyMetaData& PropertyMetaData : Properties)
+	{
+		FBPVariableDescription VariableDescription;
+		VariableDescription.FriendlyName = PropertyMetaData.Name.ToString();
+		VariableDescription.VarName = PropertyMetaData.Name;
+
+		for (const TTuple<FString, FString>& MetaData : PropertyMetaData.MetaData)
+		{
+			VariableDescription.SetMetaData(*MetaData.Key, MetaData.Value);
+		}
+
+		Blueprint->NewVariables.Add(VariableDescription);
+	}
 }
 
 #undef LOCTEXT_NAMESPACE

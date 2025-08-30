@@ -1,21 +1,20 @@
 ﻿#pragma once
 
-#include "CSTypeInfo.h"
-#include "TypeGenerator/Register/MetaData/CSClassMetaData.h"
-#include "UnrealSharpCore/TypeGenerator/Register/CSGeneratedClassBuilder.h"
+#include "CSManagedTypeInfo.h"
 
-struct UNREALSHARPCORE_API FCSharpClassInfo : TCSharpTypeInfo<FCSClassMetaData, UClass, FCSGeneratedClassBuilder>
+struct UNREALSHARPCORE_API FCSClassInfo final : FCSManagedTypeInfo
 {
-	FCSharpClassInfo(const TSharedPtr<FJsonValue>& MetaData, const TSharedPtr<FCSAssembly>& InOwningAssembly);
-	FCSharpClassInfo(UClass* InField, const TSharedPtr<FCSAssembly>& InOwningAssembly, const TSharedPtr<FGCHandle>& TypeHandle);
+	FCSClassInfo(const TSharedPtr<FCSTypeReferenceMetaData>& MetaData, UCSAssembly* InOwningAssembly, UClass* InClass)
+		: FCSManagedTypeInfo(MetaData, InOwningAssembly, InClass)
+	{
+	}
 
-	// TCharpTypeInfo interface implementation
-	virtual UClass* InitializeBuilder() override;
+	FCSClassInfo(UField* InField, UCSAssembly* InOwningAssembly)
+		: FCSManagedTypeInfo(InField, InOwningAssembly)
+	{
+	}
+
+	// FCSManagedTypeInfo interface implementation
+	virtual UField* StartBuildingManagedType() override;
 	// End of implementation
-
-	TSharedPtr<FGCHandle> GetTypeHandle();
-
-private:
-	friend struct FCSAssembly;
-	TSharedPtr<FGCHandle> TypeHandle;
 };

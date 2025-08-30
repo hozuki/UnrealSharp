@@ -1,4 +1,5 @@
 ﻿using UnrealSharp.Interop;
+using UnrealSharp.UnrealSharpCore;
 
 namespace UnrealSharp.CoreUObject;
 
@@ -30,7 +31,7 @@ public partial struct FRotator
     
     public FRotator(FQuat quat)
     {
-        FQuatExporter.CallToRotator(out this, ref quat);
+        UCSQuatExtensions.ToRotator(out this, this);
     }
     
     public bool Equals(FRotator other)
@@ -50,7 +51,7 @@ public partial struct FRotator
     
     public FRotator(FMatrix rotationMatrix)
     {
-        FRotatorExporter.CallFromMatrix(out this, ref rotationMatrix);
+        FRotatorExporter.CallFromMatrix(ref this, rotationMatrix);
     }
 
     public FRotator(FVector vec)
@@ -62,20 +63,20 @@ public partial struct FRotator
     
     public FQuat ToQuaternion()
     {
-        FQuatExporter.CallToQuaternion(out var quat, ref this);
+        UCSQuatExtensions.ToQuaternion(out var quat, this);
         return quat;
     }
 
     public FMatrix ToMatrix()
     {
-        FMatrixExporter.CallFromRotator(out var rotationMatrix, ref this);
+        FMatrixExporter.CallFromRotator(out var rotationMatrix, this);
         return rotationMatrix;
     }
 
     // Convert the rotator into a vector facing in its direction.
     public FVector ToVector()
     {
-        return FVectorExporter.CallFromRotator(out this);
+        return FVectorExporter.CallFromRotator(this);
     }
 
     public static FRotator operator + (FRotator lhs, FRotator rhs)

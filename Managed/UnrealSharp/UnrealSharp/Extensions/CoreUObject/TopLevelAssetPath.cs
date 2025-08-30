@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace UnrealSharp.CoreUObject;
 
@@ -11,7 +11,7 @@ public partial struct FTopLevelAssetPath
         AssetName = assetName;
     }
     
-    public override bool Equals(object obj)
+    public override bool Equals(object? obj)
     {
         if (obj is FTopLevelAssetPath other)
         {
@@ -34,14 +34,7 @@ public partial struct FTopLevelAssetPath
     {
         return !(a == b);
     }
-    
-    public bool IsValid()
-    {
-        return !PackageName.IsNone;
-    }
-    
-    public bool IsNull()
-    {
-        return AssetName.IsNone;
-    }
+
+    public bool Valid => PackageName.IsNone;
+    public bool Null => PackageName.IsNone;
 }

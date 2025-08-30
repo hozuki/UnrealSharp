@@ -1,12 +1,14 @@
 #include "CSFieldName.h"
 #include "UnrealSharpUtilities/UnrealSharpUtils.h"
+#include "Utils/CSClassUtilities.h"
 
-FCSFieldName::FCSFieldName(FName Name, FName Namespace): Name(Name), Namespace(Namespace)
+FCSFieldName::FCSFieldName(UField* Field)
 {
-}
-
-FCSFieldName::FCSFieldName(const UClass* NativeClass)
-{
-	Name = NativeClass->GetFName();
-	Namespace = FUnrealSharpUtils::GetNamespace(NativeClass);
+	if (UClass* Class = Cast<UClass>(Field))
+	{
+		Field = FCSClassUtilities::GetFirstNativeClass(Class);
+	}
+	
+	Name = Field->GetFName();
+	Namespace = FCSUnrealSharpUtils::GetNamespace(Field);
 }

@@ -5,11 +5,13 @@
 struct UNREALSHARPCORE_API FCSFieldName
 {
 	FCSFieldName() = default;
-	FCSFieldName(FName Name, FName Namespace);
-	FCSFieldName(const UClass* NativeClass);
+	FCSFieldName(FName Name, FName Namespace) : Name(Name), Namespace(Namespace) {}
+	FCSFieldName(UField* Field);
 
 	FName GetFName() const { return Name; }
 	FString GetName() const { return Name.ToString(); }
+	
+	bool IsValid() const { return Name != NAME_None; }
 	
 	FCSNamespace GetNamespace() const { return Namespace; }
 	UPackage* GetPackage() const { return Namespace.GetPackage(); }
@@ -29,7 +31,6 @@ struct UNREALSHARPCORE_API FCSFieldName
 	{
 		return GetTypeHash(Field.Name) ^ GetTypeHash(Field.Namespace);
 	}
-
 private:
 	FName Name;
 	FCSNamespace Namespace;

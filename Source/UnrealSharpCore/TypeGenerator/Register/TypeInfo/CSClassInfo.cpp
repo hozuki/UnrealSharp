@@ -1,50 +1,20 @@
-﻿#include "CSClassInfo.h"
-
+#include "CSClassInfo.h"
 #include "CSAssembly.h"
+#include "TypeGenerator/Register/MetaData/CSClassMetaData.h"
 
-FCSharpClassInfo::FCSharpClassInfo(const TSharedPtr<FJsonValue>& MetaData, const TSharedPtr<FCSAssembly>& InOwningAssembly) : TCSharpTypeInfo(MetaData, InOwningAssembly)
+UField* FCSClassInfo::StartBuildingManagedType()
 {
-	TypeHandle = InOwningAssembly->TryFindTypeHandle(TypeMetaData->FieldName);
-}
-
-FCSharpClassInfo::FCSharpClassInfo(UClass* InField, const TSharedPtr<FCSAssembly>& InOwningAssembly, const TSharedPtr<FGCHandle>& InTypeHandle)
-{
-	Field = InField;
-	OwningAssembly = InOwningAssembly;
-	TypeHandle = InTypeHandle;
-}
-
-UClass* FCSharpClassInfo::InitializeBuilder()
-{
-	if (Field && Field->HasAllClassFlags(CLASS_Native))
+	if (!Field.IsValid())
 	{
-		return Field;
-	}
+		TSharedPtr<const FCSClassMetaData> ClassMetaData = GetTypeMetaData<FCSClassMetaData>();
+		UClass* ParentClass = ClassMetaData->ParentClass.GetOwningClass();
 
-	if (!IsValid(Field) || !IsValid(Field->GetSuperClass()))
-	{
-		UClass* ParentClass = TypeMetaData->ParentClass.GetOwningClass();
-
-		if (!ParentClass)
+		if (!IsValid(ParentClass))
 		{
-			OwningAssembly->AddPendingClass(TypeMetaData->ParentClass, this);
+			OwningAssembly->AddPendingClass(ClassMetaData->ParentClass, this);
 			return nullptr;
 		}
 	}
 
-	return TCSharpTypeInfo::InitializeBuilder();
+	return FCSManagedTypeInfo::StartBuildingManagedType();
 }
-
-TSharedPtr<FGCHandle> FCSharpClassInfo::GetTypeHandle()
-{
-#if WITH_EDITOR
-	if (!TypeHandle.IsValid() || TypeHandle->IsNull())
-	{
-		// Lazy load the type handle in editor. Gets null during hot reload.
-		TypeHandle = OwningAssembly->TryFindTypeHandle(TypeMetaData->FieldName);
-	}
-#endif
-
-	return TypeHandle;
-}
-

@@ -1,9 +1,11 @@
 #include "CSPropertyFactory.h"
+
+#include "INotifyFieldValueChanged.h"
 #include "PropertyGenerators/CSPropertyGenerator.h"
 #include "UObject/UnrealType.h"
 #include "UObject/Class.h"
 #include "UnrealSharpCore/TypeGenerator/Register/CSMetaDataUtils.h"
-#include "TypeGenerator/Register/MetaData/CSDelegateMetaData.h"
+#include "TypeGenerator/Register/MetaData/CSDelegatePropertyMetaData.h"
 #include "UnrealSharpUtilities/UnrealSharpUtils.h"
 
 TArray<TObjectPtr<UCSPropertyGenerator>> FCSPropertyFactory::PropertyGenerators;
@@ -16,7 +18,7 @@ void FCSPropertyFactory::Initialize()
 	}
 	
 	TArray<UCSPropertyGenerator*> FoundPropertyGeneratorClasses;
-	FUnrealSharpUtils::GetAllCDOsOfClass<UCSPropertyGenerator>(FoundPropertyGeneratorClasses);
+	FCSUnrealSharpUtils::GetAllCDOsOfClass<UCSPropertyGenerator>(FoundPropertyGeneratorClasses);
 	
 	PropertyGenerators.Reserve(FoundPropertyGeneratorClasses.Num());
 	
@@ -55,19 +57,23 @@ FProperty* FCSPropertyFactory::CreateProperty(UField* Outer, const FCSPropertyMe
 		}
 	}
 #endif
-	
-	if (NewProperty->HasAnyPropertyFlags(CPF_Net) && Outer->IsA<UBlueprintGeneratedClass>())
-	{
-		UBlueprintGeneratedClass* OwnerClass = static_cast<UBlueprintGeneratedClass*>(Outer);
-		++OwnerClass->NumReplicatedProperties;
-			
-		if (!PropertyMetaData.RepNotifyFunctionName.IsNone())
-		{
-			NewProperty->RepNotifyFunc = PropertyMetaData.RepNotifyFunctionName;
-		}
-	}
-		
+
 	FCSMetaDataUtils::ApplyMetaData(PropertyMetaData.MetaData, NewProperty);
+	
+	if (UBlueprintGeneratedClass* OwningClass = Cast<UBlueprintGeneratedClass>(Outer))
+	{
+		if (NewProperty->HasAnyPropertyFlags(CPF_Net))
+		{
+			++OwningClass->NumReplicatedProperties;
+			
+			if (!PropertyMetaData.RepNotifyFunctionName.IsNone())
+			{
+				NewProperty->RepNotifyFunc = PropertyMetaData.RepNotifyFunctionName;
+			}
+		}
+
+		TryAddPropertyAsFieldNotify(PropertyMetaData, OwningClass);
+	}
 
 	NewProperty->SetFlags(RF_LoadCompleted);
 	return NewProperty;
@@ -120,5 +126,19 @@ UCSPropertyGenerator* FCSPropertyFactory::FindPropertyGenerator(ECSPropertyType 
 	
 	return nullptr;
 }
+
+void FCSPropertyFactory::TryAddPropertyAsFieldNotify(const FCSPropertyMetaData& PropertyMetaData, UBlueprintGeneratedClass* Class)
+{
+	bool bImplementsInterface = Class->ImplementsInterface(UNotifyFieldValueChanged::StaticClass());
+	bool bHasFieldNotifyMetaData = PropertyMetaData.HasMetaData(TEXT("FieldNotify"));
+	
+	if (!bImplementsInterface || !bHasFieldNotifyMetaData)
+	{
+		return;
+	}
+	
+	Class->FieldNotifies.Add(FFieldNotificationId(PropertyMetaData.Name));
+}
+
 
 

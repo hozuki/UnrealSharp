@@ -3,12 +3,13 @@ using Mono.Cecil.Cil;
 using Mono.Cecil.Rocks;
 using UnrealSharpWeaver.MetaData;
 using UnrealSharpWeaver.NativeTypes;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.TypeProcessors;
 
 public static class FunctionProcessor
 {
-    public static void PrepareFunctionForRewrite(FunctionMetaData function, TypeDefinition classDefinition)
+    public static void PrepareFunctionForRewrite(FunctionMetaData function, TypeDefinition classDefinition, bool forceOverwriteBody = false)
     {
         FieldDefinition? paramsSizeField = null;
 
@@ -21,23 +22,23 @@ public static class FunctionProcessor
                 AddNativePropertyField(classDefinition, param, function, i, function.RewriteInfo.FunctionParams);
             }
 
-            paramsSizeField = WeaverHelper.AddFieldToType(classDefinition, $"{function.Name}_ParamsSize", WeaverHelper.Int32TypeRef);
+            paramsSizeField = classDefinition.AddField($"{function.Name}_ParamsSize", WeaverImporter.Instance.Int32TypeRef);
             function.RewriteInfo.FunctionParamSizeField = paramsSizeField;
         }
 
-        if (function.HasReturnValue)
+        if (function.ReturnValue != null)
         {
             int index = function.Parameters.Length > 0 ? function.Parameters.Length : 0;
             AddOffsetField(classDefinition, function.ReturnValue, function, index, function.RewriteInfo.FunctionParams);
             AddNativePropertyField(classDefinition, function.ReturnValue, function, index, function.RewriteInfo.FunctionParams);
         }
         
-        if (function.IsBlueprintEvent || function.IsRpc || FunctionMetaData.IsInterfaceFunction(function.MethodDef))
+        if (forceOverwriteBody || function.IsBlueprintEvent || function.IsRpc)
         {
-            function.FunctionPointerField = WeaverHelper.AddFieldToType(classDefinition, $"{function.Name}_NativeFunction", WeaverHelper.IntPtrType, FieldAttributes.Private);
-            RewriteMethodAsUFunctionInvoke(classDefinition, function, paramsSizeField, function.RewriteInfo.FunctionParams);
+            function.FunctionPointerField = classDefinition.AddField($"{function.Name}_NativeFunction", WeaverImporter.Instance.IntPtrType, FieldAttributes.Private);
+            RewriteMethodAsUFunctionInvoke(classDefinition, function, paramsSizeField, function.RewriteInfo.FunctionParams, forceOverwriteBody);
         }
-        else if (WeaverHelper.HasAnyFlags(function.FunctionFlags, EFunctionFlags.BlueprintCallable))
+        else if (function.FunctionFlags.HasAnyFlags(EFunctionFlags.BlueprintCallable))
         {
             foreach (var virtualFunction in classDefinition.Methods)
             {
@@ -63,6 +64,11 @@ public static class FunctionProcessor
     
     public static void LoadNativeFunctionField(ILProcessor processor, FunctionMetaData functionMetaData)
     {
+        if (functionMetaData.FunctionPointerField == null)
+        {
+            throw new InvalidOperationException("Function pointer field is null.");
+        }
+        
         if (functionMetaData.FunctionPointerField.IsStatic)
         {
             processor.Emit(OpCodes.Ldsfld, functionMetaData.FunctionPointerField);
@@ -94,7 +100,7 @@ public static class FunctionProcessor
     
     public static MethodDefinition MakeImplementationMethod(FunctionMetaData func)
     {
-        MethodDefinition copiedMethod = WeaverHelper.CopyMethod(func.MethodDef.Name + "_Implementation", func.MethodDef);
+        MethodDefinition copiedMethod = Utilities.MethodUtilities.CopyMethod(func.MethodDef.Name + "_Implementation", func.MethodDef);
         if (copiedMethod.IsVirtual)
         {
             // Find the call to the original function and replace it with a call to the implementation.
@@ -112,14 +118,14 @@ public static class FunctionProcessor
                     continue;
                 }
 
-                if (!WeaverHelper.IsChildOf(copiedMethod.DeclaringType.Resolve(), calledMethod.DeclaringType.Resolve()) 
+                if (!copiedMethod.DeclaringType.Resolve().IsChildOf(calledMethod.DeclaringType.Resolve()) 
                     || !HasSameSignature(copiedMethod, calledMethod))
                 {
                     continue;
                 }
 
-                MethodReference implementationMethod = WeaverHelper.FindMethod(copiedMethod.DeclaringType.BaseType.Resolve(), copiedMethod.Name)!;
-                instruction.Operand = WeaverHelper.ImportMethod(implementationMethod);
+                MethodReference implementationMethod = copiedMethod.DeclaringType.BaseType.Resolve().FindMethod(copiedMethod.Name)!;
+                instruction.Operand = implementationMethod.ImportMethod();
             }
         }
         return copiedMethod;
@@ -161,10 +167,10 @@ public static class FunctionProcessor
 
     private static void MakeManagedMethodInvoker(TypeDefinition type, FunctionMetaData func, MethodDefinition methodToCall, FunctionParamRewriteInfo[] paramRewriteInfos)
     {
-        MethodDefinition invokerFunction = WeaverHelper.AddMethodToType(type, "Invoke_" + func.Name, 
-            WeaverHelper.VoidTypeRef, 
+        MethodDefinition invokerFunction = type.AddMethod("Invoke_" + func.Name, 
+            WeaverImporter.Instance.VoidTypeRef, 
             MethodAttributes.Private, 
-            [WeaverHelper.IntPtrType, WeaverHelper.IntPtrType]);
+            [WeaverImporter.Instance.IntPtrType, WeaverImporter.Instance.IntPtrType]);
 
         ILProcessor processor = invokerFunction.Body.GetILProcessor();
         Instruction loadBuffer = processor.Create(OpCodes.Ldarg_1);
@@ -174,12 +180,12 @@ public static class FunctionProcessor
         for (int i = 0; i < func.Parameters.Length; ++i)
         {
             PropertyMetaData param = func.Parameters[i];
-            TypeReference paramType = WeaverHelper.ImportType(param.PropertyDataType.CSharpType);
-            paramVariables[i] = WeaverHelper.AddVariableToMethod(invokerFunction, paramType);
+            TypeReference paramType = param.PropertyDataType.CSharpType.ImportType();
+            paramVariables[i] = invokerFunction.AddLocalVariable(paramType);
             
             param.PropertyDataType.PrepareForRewrite(type, param, methodToCall);
 
-            if (param.PropertyFlags.HasFlag(PropertyFlags.OutParm))
+            if (param.PropertyFlags.HasFlag(PropertyFlags.OutParm) && !param.PropertyFlags.HasFlag(PropertyFlags.ReferenceParm))
             {
                 continue;
             }
@@ -210,12 +216,12 @@ public static class FunctionProcessor
 
         if (func.ReturnValue != null)
         {
-            TypeReference returnType = WeaverHelper.ImportType(func.ReturnValue.PropertyDataType.CSharpType);
-            WeaverHelper.AddVariableToMethod(invokerFunction, returnType);
+            TypeReference returnType = func.ReturnValue.PropertyDataType.CSharpType.ImportType();
+            invokerFunction.AddLocalVariable(returnType);
             returnIndex = invokerFunction.Body.Variables.Count - 1;
         }
 
-        processor.Emit(callOp, WeaverHelper.ImportMethod(methodToCall));
+        processor.Emit(callOp, methodToCall.ImportMethod());
 
         // Marshal out params back to the native parameter buffer.
         for (int i = 0; i < paramVariables.Length; ++i)
@@ -243,7 +249,7 @@ public static class FunctionProcessor
                 loadLocalVariable);
         }
 
-        if (func.HasReturnValue)
+        if (func.ReturnValue != null)
         {
             NativeDataType nativeReturnType = func.ReturnValue.PropertyDataType;
             processor.Emit(OpCodes.Stloc, returnIndex);
@@ -256,14 +262,31 @@ public static class FunctionProcessor
                 processor.Create(OpCodes.Ldc_I4_0), loadReturnProperty);
         }
         
-        WeaverHelper.FinalizeMethod(invokerFunction);
+        invokerFunction.FinalizeMethod();
     }
 
-    public static void RewriteMethodAsUFunctionInvoke(TypeDefinition type, FunctionMetaData func, FieldDefinition? paramsSizeField, FunctionParamRewriteInfo[] paramRewriteInfos)
+    private static void PrepareForRawEventInvoker(TypeDefinition type, FunctionMetaData func)
     {
-        if (func.MethodDef.Body != null)
+        
+        foreach (PropertyMetaData param in func.Parameters)
+        {
+            param.PropertyDataType.PrepareForRewrite(type, param, func);
+        }
+
+        if (func.ReturnValue == null) return;
+        NativeDataType nativeReturnType = func.ReturnValue.PropertyDataType;
+        nativeReturnType.PrepareForRewrite(type, func.ReturnValue, func);
+    }
+    
+    public static void RewriteMethodAsUFunctionInvoke(TypeDefinition type, FunctionMetaData func, FieldDefinition? paramsSizeField, FunctionParamRewriteInfo[] paramRewriteInfos, bool forceOverwriteBody = false)
+    {
+        if (!forceOverwriteBody && func.MethodDef.Body != null)
         {
             MakeManagedMethodInvoker(type, func, MakeImplementationMethod(func), paramRewriteInfos);
+        }
+        else
+        {
+            PrepareForRawEventInvoker(type, func);
         }
         
         RewriteOriginalFunctionToInvokeNative(type, func, func.MethodDef, paramsSizeField, paramRewriteInfos);
@@ -277,6 +300,11 @@ public static class FunctionProcessor
     {
         // Remove the original method body. We'll replace it with a call to the native function.
         methodDef.Body = new MethodBody(methodDef);
+        
+        if (metadata.FunctionPointerField == null)
+        {
+            throw new InvalidOperationException("Function pointer field is null.");
+        }
 
         bool staticNativeFunction = metadata.FunctionPointerField.IsStatic;
         bool hasReturnValue = !methodDef.ReturnsVoid();
@@ -295,7 +323,7 @@ public static class FunctionProcessor
         }
         
         processor.Emit(OpCodes.Ldarg_0);
-        processor.Emit(OpCodes.Call, WeaverHelper.NativeObjectGetter);
+        processor.Emit(OpCodes.Call, WeaverImporter.Instance.NativeObjectGetter);
 
         if (staticNativeFunction)
         {
@@ -313,10 +341,21 @@ public static class FunctionProcessor
         }
         else
         {
-            processor.Emit(OpCodes.Ldsfld, WeaverHelper.IntPtrZero);
+            processor.Emit(OpCodes.Ldsfld, WeaverImporter.Instance.IntPtrZero);
         }
 
-        processor.Emit(OpCodes.Call, WeaverHelper.InvokeNativeFunctionMethod);
+        if (hasReturnValue)
+        {
+            processor.Emit(OpCodes.Ldloc, argumentsBufferPtr);
+            processor.Emit(OpCodes.Ldsfld, metadata.ReturnValue!.PropertyOffsetField);
+            processor.Emit(OpCodes.Call, WeaverImporter.Instance.IntPtrAdd);
+        }
+        else
+        {
+            processor.Emit(OpCodes.Ldsfld, WeaverImporter.Instance.IntPtrZero);
+        }
+        
+        processor.Emit(OpCodes.Call, DetermineInvokeFunction(metadata));
 
         foreach (Instruction instruction in allCleanupInstructions)
         {
@@ -340,13 +379,13 @@ public static class FunctionProcessor
                 Instruction[] load = NativeDataType.GetArgumentBufferInstructions(loadArgumentBuffer, paramRewriteInfos[i].OffsetField!);
                 param.PropertyDataType.WriteMarshalFromNative(processor, type, load, processor.Create(OpCodes.Ldc_I4_0));
             
-                Instruction setInstructionOutParam = WeaverHelper.CreateSetInstructionOutParam(methodDef.Parameters[i], param.PropertyDataType.PropertyType);
+                Instruction setInstructionOutParam = methodDef.Parameters[i].CreateSetInstructionOutParam(param.PropertyDataType.PropertyType);
                 processor.Append(setInstructionOutParam);
             }
         }
 
         // Marshal return value back from the native parameter buffer.
-        if (metadata.HasReturnValue)
+        if (metadata.ReturnValue != null)
         {
             // Return value is always the last parameter.
             Instruction[] load = NativeDataType.GetArgumentBufferInstructions(loadArgumentBuffer, paramRewriteInfos[^1].OffsetField!);
@@ -363,21 +402,21 @@ public static class FunctionProcessor
         Instruction branchTarget = processor.Body.Instructions[0];
         processor.InsertBefore(branchTarget, processor.Create(OpCodes.Ldarg_0));
         processor.InsertBefore(branchTarget, processor.Create(OpCodes.Ldfld, metadata.FunctionPointerField));
-        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Ldsfld, WeaverHelper.IntPtrZero));
+        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Ldsfld, WeaverImporter.Instance.IntPtrZero));
         
-        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Call, WeaverHelper.IntPtrEqualsOperator));
+        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Call, WeaverImporter.Instance.IntPtrEqualsOperator));
 
         Instruction branchPosition = processor.Create(OpCodes.Ldarg_0);
 
         processor.InsertBefore(branchTarget, branchPosition);
         processor.InsertBefore(branchTarget, processor.Create(OpCodes.Ldarg_0));
-        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Call, WeaverHelper.NativeObjectGetter));
+        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Call, WeaverImporter.Instance.NativeObjectGetter));
         processor.InsertBefore(branchTarget, processor.Create(OpCodes.Ldstr, methodDef.Name));
-        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Call, WeaverHelper.GetNativeFunctionFromInstanceAndNameMethod));
+        processor.InsertBefore(branchTarget, processor.Create(OpCodes.Call, WeaverImporter.Instance.GetNativeFunctionFromInstanceAndNameMethod));
         processor.InsertBefore(branchTarget, processor.Create(OpCodes.Stfld, metadata.FunctionPointerField));
         processor.InsertBefore(branchPosition, processor.Create(OpCodes.Brfalse, branchTarget));
         
-        WeaverHelper.OptimizeMethod(methodDef);
+        methodDef.OptimizeMethod();
     }
 
     public static void RewriteMethodAsAsyncUFunctionImplementation(MethodDefinition methodDefinition)
@@ -388,7 +427,7 @@ public static class FunctionProcessor
 
     public static MethodDefinition CreateMethod(TypeDefinition declaringType, string name, MethodAttributes attributes, TypeReference? returnType = null, TypeReference[]? parameters = null)
     {
-        MethodDefinition def = new MethodDefinition(name, attributes, returnType ?? WeaverHelper.VoidTypeRef);
+        MethodDefinition def = new MethodDefinition(name, attributes, returnType ?? WeaverImporter.Instance.VoidTypeRef);
 
         if (parameters != null)
         {
@@ -409,7 +448,7 @@ public static class FunctionProcessor
     
     public static void AddOffsetField(TypeDefinition classDefinition, PropertyMetaData propertyMetaData, FunctionMetaData func, int index, FunctionParamRewriteInfo[] paramRewriteInfos)
     {
-        FieldDefinition newField = WeaverHelper.AddFieldToType(classDefinition, func.Name + "_" + propertyMetaData.Name + "_Offset", WeaverHelper.Int32TypeRef);
+        FieldDefinition newField = classDefinition.AddField(func.Name + "_" + propertyMetaData.Name + "_Offset", WeaverImporter.Instance.Int32TypeRef);
         paramRewriteInfos[index].OffsetField = newField;
         propertyMetaData.PropertyOffsetField = newField;
     }
@@ -421,7 +460,7 @@ public static class FunctionProcessor
             return;
         }
 
-        var newField = WeaverHelper.AddFieldToType(classDefinition, func.Name + "_" + propertyMetaData.Name + "_NativeProperty", WeaverHelper.IntPtrType,
+        var newField = classDefinition.AddField(func.Name + "_" + propertyMetaData.Name + "_NativeProperty", WeaverImporter.Instance.IntPtrType,
             FieldAttributes.InitOnly | FieldAttributes.Static | FieldAttributes.Private);
         paramRewriteInfos[index].NativePropertyField = newField;
         propertyMetaData.NativePropertyField = newField;
@@ -436,15 +475,12 @@ public static class FunctionProcessor
         out Instruction loadArgumentBuffer, 
         List<Instruction> allCleanupInstructions)
     {
-        // byte* ptr = stackalloc byte[TestFunction_ParamsSize];
-        //IL_002b: ldsfld int32 UnrealSharp.MyActorClass::TestFunction_ParamsSize
-        //IL_0030: conv.i4
-        //IL_0031: localloc
-        //IL_0033: stloc 0
+        VariableDefinition argumentsBuffer = methodDef.AddLocalVariable(new PointerType(WeaverImporter.Instance.ByteTypeRef));
+        methodDef.Body.Variables.Add(argumentsBuffer);
+        
         processor.Emit(OpCodes.Ldsfld, paramsSizeField);
         processor.Emit(OpCodes.Conv_I4);
         processor.Emit(OpCodes.Localloc);
-        VariableDefinition argumentsBuffer = WeaverHelper.AddVariableToMethod(methodDef, new PointerType(WeaverHelper.ByteTypeRef));
         processor.Emit(OpCodes.Stloc, argumentsBuffer);
 
         // nint num = (nint) ptr;
@@ -453,13 +489,13 @@ public static class FunctionProcessor
         //IL_003c: stloc 1
         processor.Emit(OpCodes.Ldloc, argumentsBuffer);
         processor.Emit(OpCodes.Conv_I);
-        argumentsBufferPtr = WeaverHelper.AddVariableToMethod(methodDef, WeaverHelper.IntPtrType);
+        argumentsBufferPtr = methodDef.AddLocalVariable(WeaverImporter.Instance.IntPtrType);
         processor.Emit(OpCodes.Stloc, argumentsBufferPtr);
         
         // Initialize values
         LoadNativeFunctionField(processor, metadata);
         processor.Emit(OpCodes.Ldloc, argumentsBufferPtr);
-        processor.Emit(OpCodes.Call, WeaverHelper.InitializeStructMethod);
+        processor.Emit(OpCodes.Call, WeaverImporter.Instance.InitializeStructMethod);
         
         loadArgumentBuffer = processor.Create(OpCodes.Ldloc, argumentsBufferPtr);
 
@@ -487,6 +523,21 @@ public static class FunctionProcessor
                 allCleanupInstructions.AddRange(cleanupInstructions);
             }
         }
+    }
+
+    static MethodReference DetermineInvokeFunction(FunctionMetaData functionMetaData)
+    {
+        if (functionMetaData.IsRpc)
+        {
+            return WeaverImporter.Instance.InvokeNativeNetFunction;
+        }
+
+        if (functionMetaData.HasOutParams)
+        {
+            return WeaverImporter.Instance.InvokeNativeFunctionOutParms;
+        }
+
+        return WeaverImporter.Instance.InvokeNativeFunctionMethod;
     }
     
 }

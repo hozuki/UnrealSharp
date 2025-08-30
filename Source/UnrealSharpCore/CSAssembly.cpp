@@ -1,41 +1,39 @@
 ﻿#include "CSAssembly.h"
-#include "CSManagedMethod.h"
 #include "UnrealSharpCore.h"
 #include "Misc/Paths.h"
 #include "CSManager.h"
 #include "CSUnrealSharpSettings.h"
 #include "Logging/StructuredLog.h"
 #include "TypeGenerator/CSClass.h"
+#include "TypeGenerator/CSEnum.h"
+#include "TypeGenerator/CSInterface.h"
+#include "TypeGenerator/CSScriptStruct.h"
 #include "TypeGenerator/Register/MetaData/CSClassMetaData.h"
+#include "TypeGenerator/Register/MetaData/CSDelegateMetaData.h"
 #include "TypeGenerator/Register/MetaData/CSEnumMetaData.h"
 #include "TypeGenerator/Register/MetaData/CSInterfaceMetaData.h"
 #include "TypeGenerator/Register/MetaData/CSStructMetaData.h"
 #include "TypeGenerator/Register/TypeInfo/CSClassInfo.h"
-#include "TypeGenerator/Register/TypeInfo/CSEnumInfo.h"
-#include "TypeGenerator/Register/TypeInfo/CSInterfaceInfo.h"
-#include "TypeGenerator/Register/TypeInfo/CSStructInfo.h"
+#include "Utils/CSClassUtilities.h"
 
-FCSAssembly::FCSAssembly(const FString& InAssemblyPath)
+void UCSAssembly::SetAssemblyPath(const FStringView InAssemblyPath)
 {
-	AssemblyPath = FPaths::ConvertRelativePathToFull(InAssemblyPath);
+	if (!AssemblyPath.IsEmpty())
+	{
+		return;
+	}
+	
+	AssemblyPath = FPaths::ConvertRelativePathToFull(InAssemblyPath.GetData());
 
 #if defined(_WIN32)
 	// Replace forward slashes with backslashes
 	AssemblyPath.ReplaceInline(TEXT("/"), TEXT("\\"));
 #endif
-		
+
 	AssemblyName = *FPaths::GetBaseFilename(AssemblyPath);
-
-	GUObjectArray.AddUObjectDeleteListener(this);
-
-	FModuleManager::Get().OnModulesChanged().AddRaw(this, &FCSAssembly::OnModulesChanged);
-	
-	// Remove this listener when the engine is shutting down.
-	// Otherwise, we'll get a crash when the GC cleans up all the UObject.
-	FCoreDelegates::OnPreExit.AddRaw(this, &FCSAssembly::OnEnginePreExit);
 }
 
-bool FCSAssembly::LoadAssembly(bool bisCollectible)
+bool UCSAssembly::LoadAssembly(bool bisCollectible)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("FCSAssembly::LoadAssembly: ") + AssemblyName.ToString()));
 	
@@ -44,13 +42,14 @@ bool FCSAssembly::LoadAssembly(bool bisCollectible)
 		UE_LOG(LogUnrealSharp, Display, TEXT("%s is already loaded"), *AssemblyPath);
 		return true;
 	}
-	
+
 	if (!FPaths::FileExists(AssemblyPath))
 	{
 		UE_LOG(LogUnrealSharp, Display, TEXT("%s doesn't exist"), *AssemblyPath);
 		return false;
 	}
-	
+
+	bIsLoading = true;
 	FGCHandle NewHandle = UCSManager::Get().GetManagedPluginsCallbacks().LoadPlugin(*AssemblyPath, bisCollectible);
 	NewHandle.Type = GCHandleType::WeakHandle;
 
@@ -59,61 +58,70 @@ bool FCSAssembly::LoadAssembly(bool bisCollectible)
 		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to load: %s"), *AssemblyPath);
 		return false;
 	}
+	
+	ManagedAssemblyHandle = MakeShared<FGCHandle>(NewHandle);
+	FModuleManager::Get().OnModulesChanged().AddUObject(this, &UCSAssembly::OnModulesChanged);
 
-	AssemblyHandle = MakeShared<FGCHandle>(NewHandle);
-	AllocatedHandles.Add(AssemblyHandle);
-
-	if (ProcessMetadata())
+	if (ProcessTypeMetadata())
 	{
-		BuildUnrealTypes();
+		for (const TPair<FCSFieldName, TSharedPtr<FCSManagedTypeInfo>>& NameToTypeInfo : AllTypes)
+		{
+			NameToTypeInfo.Value->StartBuildingManagedType();
+		}
 	}
 
+	bIsLoading = false;
 	UCSManager::Get().OnManagedAssemblyLoadedEvent().Broadcast(AssemblyName);
 	return true;
 }
 
-template<typename T, typename MetaDataType>
-void RegisterMetaData(TSharedPtr<FCSAssembly> OwningAssembly, const TSharedPtr<FJsonValue>& MetaData, TMap<FCSFieldName, TSharedPtr<T>>& Map, TFunction<void(TSharedPtr<T>)> OnRebuild = nullptr)
+template <typename T, typename MetaDataType>
+void RegisterMetaData(UCSAssembly* OwningAssembly, const TSharedPtr<FJsonValue>& MetaData,
+	TMap<FCSFieldName,
+	TSharedPtr<FCSManagedTypeInfo>>& Map,
+	UClass* FieldType,
+	TFunction<void(TSharedPtr<FCSManagedTypeInfo>)> OnRebuild = nullptr)
 {
 	const TSharedPtr<FJsonObject>& MetaDataObject = MetaData->AsObject();
-	
-	FString Name = MetaDataObject->GetStringField(TEXT("Name"));
-	FString Namespace = MetaDataObject->GetStringField(TEXT("Namespace"));
-	FCSFieldName FullName(*Name, *Namespace);
-	
-	TSharedPtr<T> ExistingValue = Map.FindRef(FullName);
-	
+
+	const FString Name= MetaDataObject->GetStringField(TEXT("Name"));
+	const FString Namespace = MetaDataObject->GetStringField(TEXT("Namespace"));
+	const FCSFieldName FullName(*Name, *Namespace);
+
+	TSharedPtr<FCSManagedTypeInfo> ExistingValue = Map.FindRef(FullName);
+
 	if (ExistingValue.IsValid())
 	{
-		MetaDataType NewMetaData;
-		NewMetaData.SerializeFromJson(MetaDataObject);
+		// Parse fresh metadata and update the existing info
+		MetaDataType NewMeta;
+		NewMeta.SerializeFromJson(MetaDataObject);
 
-		if (ExistingValue->State == NeedRebuild || NewMetaData != *ExistingValue->TypeMetaData)
+		if (ExistingValue->GetStructureState() == HasChangedStructure || NewMeta != *ExistingValue->GetTypeMetaData<MetaDataType>())
 		{
-			*ExistingValue->TypeMetaData = NewMetaData;
-			ExistingValue->State = NeedRebuild;
-
+			TSharedPtr<MetaDataType> MetaDataPtr = MakeShared<MetaDataType>(NewMeta);
+			ExistingValue->SetTypeMetaData(MetaDataPtr);
+			ExistingValue->SetStructureState(HasChangedStructure);
+			
 			if (OnRebuild)
 			{
 				OnRebuild(ExistingValue);
 			}
 		}
-		else
-		{
-			ExistingValue->State = NeedUpdate;
-		}
 	}
 	else
 	{
-		ExistingValue = MakeShared<T>(MetaData, OwningAssembly);
-		Map.Add(FullName, ExistingValue);
+		TSharedPtr<MetaDataType> ParsedMeta = MakeShared<MetaDataType>();
+		ParsedMeta->SerializeFromJson(MetaDataObject);
+		
+		TSharedPtr<T> NewValue = MakeShared<T>(ParsedMeta, OwningAssembly, FieldType);
+		Map.Add(FullName, NewValue);
 	}
 }
 
-bool FCSAssembly::ProcessMetadata()
+bool UCSAssembly::ProcessTypeMetadata()
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE(FCSAssembly::ProcessMetadata);
-	
+	TRACE_CPUPROFILER_EVENT_SCOPE(UCSAssembly::ProcessTypeMetadata);
+
 	const FString MetadataPath = FPaths::ChangeExtension(AssemblyPath, "metadata.json");
 	if (!FPaths::FileExists(MetadataPath))
 	{
@@ -133,328 +141,211 @@ bool FCSAssembly::ProcessMetadata()
 		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to parse JSON at: %s"), *MetadataPath);
 		return false;
 	}
-
-	TSharedPtr<FCSAssembly> OwningAssembly = SharedThis(this);
+	
 	UCSManager& Manager = UCSManager::Get();
 
 	const TArray<TSharedPtr<FJsonValue>>& StructMetaData = JsonObject->GetArrayField(TEXT("StructMetaData"));
 	for (const TSharedPtr<FJsonValue>& MetaData : StructMetaData)
 	{
-		RegisterMetaData<FCSharpStructInfo, FCSStructMetaData>(OwningAssembly, MetaData, Structs);
+		RegisterMetaData<FCSManagedTypeInfo, FCSStructMetaData>(this, MetaData, AllTypes, UCSScriptStruct::StaticClass());
 	}
 
 	const TArray<TSharedPtr<FJsonValue>>& EnumMetaData = JsonObject->GetArrayField(TEXT("EnumMetaData"));
 	for (const TSharedPtr<FJsonValue>& MetaData : EnumMetaData)
 	{
-		RegisterMetaData<FCSharpEnumInfo, FCSEnumMetaData>(OwningAssembly, MetaData, Enums);
+		RegisterMetaData<FCSManagedTypeInfo, FCSEnumMetaData>(this, MetaData, AllTypes, UCSEnum::StaticClass());
 	}
 
 	const TArray<TSharedPtr<FJsonValue>>& InterfacesMetaData = JsonObject->GetArrayField(TEXT("InterfacesMetaData"));
 	for (const TSharedPtr<FJsonValue>& MetaData : InterfacesMetaData)
 	{
-		RegisterMetaData<FCSharpInterfaceInfo, FCSInterfaceMetaData>(OwningAssembly, MetaData, Interfaces);
+		RegisterMetaData<FCSManagedTypeInfo, FCSInterfaceMetaData>(this, MetaData, AllTypes, UCSInterface::StaticClass());
+	}
+
+	const TArray<TSharedPtr<FJsonValue>>& DelegatesMetaData = JsonObject->GetArrayField(TEXT("DelegateMetaData"));
+	for (const TSharedPtr<FJsonValue>& MetaData : DelegatesMetaData)
+	{
+		RegisterMetaData<FCSManagedTypeInfo, FCSDelegateMetaData>(this, MetaData, AllTypes, UDelegateFunction::StaticClass());
 	}
 
 	const TArray<TSharedPtr<FJsonValue>>& ClassesMetaData = JsonObject->GetArrayField(TEXT("ClassMetaData"));
 	for (const TSharedPtr<FJsonValue>& MetaData : ClassesMetaData)
 	{
-		RegisterMetaData<FCSharpClassInfo, FCSClassMetaData>(OwningAssembly, MetaData, Classes, [&Manager](const TSharedPtr<FCSharpClassInfo>& ClassInfo)
-		{
-			// Structure has been changed. We must trigger full reload on all managed classes that derive from this class.
-			TArray<UClass*> DerivedClasses;
-			GetDerivedClasses(ClassInfo->Field, DerivedClasses);
-								
-			for (UClass* DerivedClass : DerivedClasses)
-			{
-				if (!Manager.IsManagedField(DerivedClass))
-				{
-					continue;
-				}
-									
-				UCSClass* ManagedClass = static_cast<UCSClass*>(DerivedClass);
-				TSharedPtr<FCSharpClassInfo> ChildClassInfo = ManagedClass->GetClassInfo();
-				ChildClassInfo->State = NeedRebuild;
-			}
-		});
+		RegisterMetaData<FCSClassInfo, FCSClassMetaData>(this, MetaData, AllTypes, UCSClass::StaticClass(),
+         [&Manager](const TSharedPtr<FCSManagedTypeInfo>& ClassInfo)
+         {
+             // Structure has been changed. We must trigger full reload on all managed classes that derive from this class.
+             TArray<UClass*> DerivedClasses;
+             GetDerivedClasses(ClassInfo->GetFieldChecked<UClass>(), DerivedClasses);
+
+             for (UClass* DerivedClass : DerivedClasses)
+             {
+                 if (!Manager.IsManagedType(DerivedClass))
+                 {
+                     continue;
+                 }
+
+                 UCSClass* ManagedClass = static_cast<UCSClass*>(DerivedClass);
+                 TSharedPtr<FCSClassInfo> ChildClassInfo = ManagedClass->GetManagedTypeInfo<FCSClassInfo>();
+                 ChildClassInfo->SetStructureState(HasChangedStructure);
+             }
+         });
 	}
-	
+
 	return true;
 }
 
-bool FCSAssembly::UnloadAssembly()
+bool UCSAssembly::UnloadAssembly()
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("FCSAssembly::UnloadAssembly: ") + AssemblyName.ToString()));
-	
-	for (TSharedPtr<FGCHandle>& Handle : AllocatedHandles)
+	if (!IsValidAssembly())
 	{
-		Handle->Dispose();
+		// Assembly is already unloaded.
+		UE_LOGFMT(LogUnrealSharp, Display, "{0} is already unloaded", *AssemblyName.ToString());
+		return true;
+	}
+
+	TRACE_CPUPROFILER_EVENT_SCOPE_TEXT(*FString(TEXT("UCSAssembly::UnloadAssembly: ") + AssemblyName.ToString()));
+
+	FGCHandleIntPtr AssemblyHandle = ManagedAssemblyHandle->GetHandle();
+	for (TSharedPtr<FGCHandle>& Handle : AllocatedManagedHandles)
+	{
+		Handle->Dispose(AssemblyHandle);
 		Handle.Reset();
 	}
-	
-	ClassHandles.Empty();
-	ObjectHandles.Empty();
-	AllocatedHandles.Empty();
-	
-	if (!UCSManager::Get().GetManagedPluginsCallbacks().UnloadPlugin(*AssemblyPath))
-	{
-		UE_LOG(LogUnrealSharp, Error, TEXT("Failed to unload: %s"), *AssemblyPath);
-		return false;
-	}
-	
-	return true;
+
+	ManagedClassHandles.Reset();
+	AllocatedManagedHandles.Reset();
+
+	// Don't need the assembly handle anymore, we use the path to unload the assembly.
+	ManagedAssemblyHandle->Dispose(ManagedAssemblyHandle->GetHandle());
+	ManagedAssemblyHandle.Reset();
+
+	return UCSManager::Get().GetManagedPluginsCallbacks().UnloadPlugin(*AssemblyPath);
 }
 
-UPackage* FCSAssembly::GetPackage(const FCSNamespace Namespace)
-{
-	UPackage* FoundPackage;
-	if (GetDefault<UCSUnrealSharpSettings>()->HasNamespaceSupport())
-	{
-		FoundPackage = UCSManager::Get().FindManagedPackage(Namespace);
-	}
-	else
-	{
-		FoundPackage = UCSManager::Get().GetGlobalUnrealSharpPackage();
-	}
-	
-	 return FoundPackage;
-}
-
-TSharedPtr<FGCHandle> FCSAssembly::TryFindTypeHandle(const FCSFieldName& FieldName)
+TSharedPtr<FGCHandle> UCSAssembly::TryFindTypeHandle(const FCSFieldName& FieldName)
 {
 	if (!IsValidAssembly())
 	{
 		return nullptr;
 	}
 
-	if (TSharedPtr<FGCHandle>* Handle = ClassHandles.Find(FieldName))
+	if (TSharedPtr<FGCHandle>* Handle = ManagedClassHandles.Find(FieldName))
 	{
 		return *Handle;
 	}
 
 	FString FullName = FieldName.GetFullName().ToString();
-	uint8* TypeHandle = FCSManagedCallbacks::ManagedCallbacks.LookupManagedType(AssemblyHandle->GetPointer(), *FullName);
-	
-	if (TypeHandle == nullptr)
+	uint8* TypeHandle = FCSManagedCallbacks::ManagedCallbacks.LookupManagedType(ManagedAssemblyHandle->GetPointer(), *FullName);
+
+	if (!TypeHandle)
 	{
 		return nullptr;
 	}
-	
+
 	TSharedPtr<FGCHandle> AllocatedHandle = MakeShared<FGCHandle>(TypeHandle, GCHandleType::WeakHandle);
-	
-	AllocatedHandles.Add(AllocatedHandle);
-	ClassHandles.Add(FieldName, AllocatedHandle);
-	
+	AllocatedManagedHandles.Add(AllocatedHandle);
+	ManagedClassHandles.Add(FieldName, AllocatedHandle);
 	return AllocatedHandle;
 }
 
-TSharedPtr<FGCHandle> FCSAssembly::TryFindTypeHandle(const UClass* Class)
-{
-	return TryFindTypeHandle(FCSFieldName(Class));
-}
-
-FCSManagedMethod FCSAssembly::GetManagedMethod(const TSharedPtr<FGCHandle>& TypeHandle, const FString& MethodName)
+TSharedPtr<FGCHandle> UCSAssembly::GetManagedMethod(const TSharedPtr<FGCHandle>& TypeHandle, const FString& MethodName)
 {
 	if (!TypeHandle.IsValid())
 	{
-		return FCSManagedMethod::Invalid();
+		UE_LOGFMT(LogUnrealSharp, Error, "Type handle is invalid for method %s", *MethodName);
+		return nullptr;
 	}
-	
+
 	uint8* MethodHandle = FCSManagedCallbacks::ManagedCallbacks.LookupManagedMethod(TypeHandle->GetPointer(), *MethodName);
-	
+
 	if (MethodHandle == nullptr)
 	{
-		UE_LOGFMT(LogUnrealSharp, Fatal, "Failed to find method %s", *MethodName);
-		return FCSManagedMethod::Invalid();
+		UE_LOG(LogUnrealSharp, Error, TEXT("Failed to find managed method for %s"), *MethodName);
+		return nullptr;
 	}
-	
+
 	TSharedPtr<FGCHandle> AllocatedHandle = MakeShared<FGCHandle>(MethodHandle, GCHandleType::WeakHandle);
-	AllocatedHandles.Add(AllocatedHandle);
-
-	FCSManagedMethod ManagedMethod(AllocatedHandle);
-	return ManagedMethod;
+	AllocatedManagedHandles.Add(AllocatedHandle);
+	return AllocatedHandle;
 }
 
-FCSManagedMethod FCSAssembly::GetManagedMethod(const UCSClass* Class, const FString& MethodName)
+TSharedPtr<FGCHandle> UCSAssembly::CreateManagedObject(const UObject* Object)
 {
-	if (!IsValidAssembly())
-	{
-		return FCSManagedMethod::Invalid();
-	}
-
-	TSharedPtr<FCSharpClassInfo> ClassInfo = Class->GetClassInfo();
-	TSharedPtr<FGCHandle> PinnedHandle = ClassInfo->GetTypeHandle();
-	return GetManagedMethod(PinnedHandle, MethodName);
-}
-
-TSharedPtr<FCSharpClassInfo> FCSAssembly::FindOrAddClassInfo(UClass* Class)
-{
-	if (UCSClass* ManagedClass = FCSGeneratedClassBuilder::GetFirstManagedClass(Class))
-	{
-		return ManagedClass->GetClassInfo();
-	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(UCSAssembly::CreateManagedObject);
 	
-	FCSFieldName FieldName(Class);
-	return FindOrAddClassInfo(FieldName);
-}
+	// Only managed/native classes have a C# counterpart.
+	UClass* Class = FCSClassUtilities::GetFirstNonBlueprintClass(Object->GetClass());
+	TSharedPtr<FCSManagedTypeInfo> TypeInfo = FindOrAddTypeInfo(Class);
+	TSharedPtr<FGCHandle> TypeHandle = TypeInfo->GetManagedTypeHandle();
 
-TSharedPtr<FCSharpClassInfo> FCSAssembly::FindOrAddClassInfo(const FCSFieldName& ClassName)
-{
-	TSharedPtr<FCSharpClassInfo> FoundClassInfo = Classes.FindRef(ClassName);
-
-	// Native classes are populated on the go when they are needed for managed code.
-	if (!FoundClassInfo.IsValid())
-	{
-		UClass* Class = TryFindField<UClass>(ClassName);
-		TSharedPtr<FGCHandle> TypeHandle = TryFindTypeHandle(Class);
-		FoundClassInfo = MakeShared<FCSharpClassInfo>(Class, SharedThis(this), TypeHandle);
-		Classes.Add(ClassName, FoundClassInfo);
-	}
-
-	return FoundClassInfo;
-}
-
-TSharedPtr<FCSharpClassInfo> FCSAssembly::FindClassInfo(const FCSFieldName& ClassName) const
-{
-	return Classes.FindRef(ClassName);
-}
-
-TSharedPtr<FCSharpStructInfo> FCSAssembly::FindStructInfo(const FCSFieldName& StructName) const
-{
-	return Structs.FindRef(StructName);
-}
-
-TSharedPtr<FCSharpEnumInfo> FCSAssembly::FindEnumInfo(const FCSFieldName& EnumName) const
-{
-	return Enums.FindRef(EnumName);
-}
-
-TSharedPtr<FCSharpInterfaceInfo> FCSAssembly::FindInterfaceInfo(const FCSFieldName& InterfaceName) const
-{
-	return Interfaces.FindRef(InterfaceName);
-}
-
-UClass* FCSAssembly::FindClass(const FCSFieldName& FieldName) const
-{
-	UClass* Class;
-	if (TSharedPtr<FCSharpClassInfo> ClassInfo = Classes.FindRef(FieldName))
-	{
-		Class = ClassInfo->InitializeBuilder();
-	}
-	else
-	{
-		Class = TryFindField<UClass>(FieldName);
-	}
-
-	check(Class);
-	return Class;
-}
-
-UScriptStruct* FCSAssembly::FindStruct(const FCSFieldName& StructName) const
-{
-	UScriptStruct* Struct;
-	if (TSharedPtr<FCSharpStructInfo> StructInfo = Structs.FindRef(StructName))
-	{
-		Struct = StructInfo->InitializeBuilder();
-	}
-	else
-	{
-		Struct = TryFindField<UScriptStruct>(StructName);
-	}
-
-	check(Struct);
-	return Struct;
-}
-
-UEnum* FCSAssembly::FindEnum(const FCSFieldName& EnumName) const
-{
-	UEnum* Enum;
-	if (TSharedPtr<FCSharpEnumInfo> EnumInfo = Enums.FindRef(EnumName))
-	{
-		Enum = EnumInfo->InitializeBuilder();
-	}
-	else
-	{
-		Enum = TryFindField<UEnum>(EnumName);
-	}
-
-	check(Enum);
-	return Enum;
-}
-
-UClass* FCSAssembly::FindInterface(const FCSFieldName& InterfaceName) const
-{
-	UClass* Interface;
-	if (TSharedPtr<FCSharpInterfaceInfo> InterfaceInfo = Interfaces.FindRef(InterfaceName))
-	{
-		Interface = InterfaceInfo->InitializeBuilder();
-	}
-	else
-	{
-		Interface = TryFindField<UClass>(InterfaceName);
-	}
-
-	check(Interface);
-	return Interface;
-}
-
-
-FGCHandle* FCSAssembly::CreateManagedObject(UObject* Object)
-{
-	TRACE_CPUPROFILER_EVENT_SCOPE(FCSAssembly::CreateNewManagedObject);
-	
-	ensureAlways(!ObjectHandles.Contains(Object));
-
-	UClass* Class = FCSGeneratedClassBuilder::GetFirstNonBlueprintClass(Object->GetClass());
-	TSharedPtr<FCSharpClassInfo> ClassInfo = FindOrAddClassInfo(Class);
-	TSharedPtr<FGCHandle> TypeHandle = ClassInfo->GetTypeHandle();
-	
-	FGCHandle NewManagedObject = FCSManagedCallbacks::ManagedCallbacks.CreateNewManagedObject(Object, TypeHandle->GetPointer());
+	TCHAR* Error = nullptr;
+	FGCHandle NewManagedObject = FCSManagedCallbacks::ManagedCallbacks.CreateNewManagedObject(Object, TypeHandle->GetPointer(), &Error);
 	NewManagedObject.Type = GCHandleType::StrongHandle;
 
 	if (NewManagedObject.IsNull())
 	{
 		// This should never happen. Potential issues: IL errors, typehandle is invalid.
-		UE_LOG(LogUnrealSharp, Fatal, TEXT("Failed to create managed object for %s"), *Object->GetName());
+		UE_LOGFMT(LogUnrealSharp, Fatal, "Failed to create managed counterpart for {0}:\n{1}", *Object->GetName(), Error);
 		return nullptr;
 	}
-	
-	return &ObjectHandles.Add(Object, NewManagedObject);
+
+	TSharedPtr<FGCHandle> Handle = MakeShared<FGCHandle>(NewManagedObject);
+	AllocatedManagedHandles.Add(Handle);
+
+	uint32 ObjectID = Object->GetUniqueID();
+	UCSManager::Get().ManagedObjectHandles.AddByHash(ObjectID, ObjectID, Handle);
+
+	return Handle;
 }
 
-FGCHandle FCSAssembly::FindManagedObject(UObject* Object)
+TSharedPtr<FGCHandle> UCSAssembly::FindOrCreateManagedInterfaceWrapper(UObject* Object, UClass* InterfaceClass)
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE(FCSAssembly::FindManagedObject);
+	TRACE_CPUPROFILER_EVENT_SCOPE(UCSAssembly::FindOrCreateManagedInterfaceWrapper);
+
+	UClass* NonBlueprintClass = FCSClassUtilities::GetFirstNonBlueprintClass(InterfaceClass);
+	TSharedPtr<FCSManagedTypeInfo> ClassInfo = FindOrAddTypeInfo(NonBlueprintClass);
+	TSharedPtr<FGCHandle> TypeHandle = ClassInfo->GetManagedTypeHandle();
 	
-	if (!::IsValid(Object))
+	uint32 ObjectID = Object->GetUniqueID();
+    TMap<uint32, TSharedPtr<FGCHandle>>& TypeMap = UCSManager::Get().ManagedInterfaceWrappers.FindOrAddByHash(ObjectID, ObjectID);
+	
+	uint32 TypeId = InterfaceClass->GetUniqueID();
+	if (TSharedPtr<FGCHandle>* Existing = TypeMap.FindByHash(TypeId, TypeId))
 	{
-		RemoveManagedObject(Object);
-		return FGCHandle();
+		return *Existing;
 	}
 
-	FGCHandle* Handle = ObjectHandles.Find(Object);
-	if (!Handle)
+    TSharedPtr<FGCHandle>* ObjectHandle = UCSManager::Get().ManagedObjectHandles.FindByHash(ObjectID, ObjectID);
+	if (ObjectHandle == nullptr)
 	{
-		Handle = CreateManagedObject(Object);
+		return nullptr;
 	}
-	return *Handle;
+    
+	FGCHandle NewManagedObjectWrapper = FCSManagedCallbacks::ManagedCallbacks.CreateNewManagedObjectWrapper((*ObjectHandle)->GetPointer(), TypeHandle->GetPointer());
+	NewManagedObjectWrapper.Type = GCHandleType::StrongHandle;
+
+	if (NewManagedObjectWrapper.IsNull())
+	{
+		// This should never happen. Potential issues: IL errors, typehandle is invalid.
+		UE_LOGFMT(LogUnrealSharp, Fatal, "Failed to create managed counterpart for {0}", *Object->GetName());
+		return nullptr;
+	}
+
+	TSharedPtr<FGCHandle> Handle = MakeShared<FGCHandle>(NewManagedObjectWrapper);
+	AllocatedManagedHandles.Add(Handle);
+	
+	TypeMap.AddByHash(TypeId, TypeId, Handle);
+	return Handle;
 }
 
-void FCSAssembly::AddPendingClass(const FCSTypeReferenceMetaData& ParentClass, FCSharpClassInfo* NewClass)
+void UCSAssembly::AddPendingClass(const FCSTypeReferenceMetaData& ParentClass, FCSClassInfo* NewClass)
 {
-	TSet<FCSharpClassInfo*>& PendingClass = PendingClasses.FindOrAdd(ParentClass);
+	TSet<FCSClassInfo*>& PendingClass = PendingClasses.FindOrAdd(ParentClass);
 	PendingClass.Add(NewClass);
 }
 
-void FCSAssembly::RemoveManagedObject(const UObjectBase* Object)
-{
-	FGCHandle Handle;
-	if (ObjectHandles.RemoveAndCopyValue(Object, Handle))
-	{
-		Handle.Dispose();
-	}
-}
-
-void FCSAssembly::OnModulesChanged(FName InModuleName, EModuleChangeReason InModuleChangeReason)
+void UCSAssembly::OnModulesChanged(FName InModuleName, EModuleChangeReason InModuleChangeReason)
 {
 	if (InModuleChangeReason != EModuleChangeReason::ModuleLoaded)
 	{
@@ -465,16 +356,16 @@ void FCSAssembly::OnModulesChanged(FName InModuleName, EModuleChangeReason InMod
 	for (auto Itr = PendingClasses.CreateIterator(); Itr; ++Itr)
 	{
 		UClass* Class = Itr.Key().GetOwningClass();
-		
+
 		if (!Class)
 		{
 			// Class still not loaded from this module.
 			continue;
 		}
 
-		for (FCSharpClassInfo* PendingClass : Itr.Value())
+		for (FCSClassInfo* PendingClass : Itr.Value())
 		{
-			PendingClass->InitializeBuilder();
+			PendingClass->StartBuildingManagedType();
 		}
 
 		Itr.RemoveCurrent();
@@ -487,42 +378,3 @@ void FCSAssembly::OnModulesChanged(FName InModuleName, EModuleChangeReason InMod
 	}
 #endif
 }
-
-void FCSAssembly::OnEnginePreExit()
-{
-	GUObjectArray.RemoveUObjectDeleteListener(this);
-}
-
-void FCSAssembly::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
-{
-	RemoveManagedObject(Object);
-}
-
-void FCSAssembly::OnUObjectArrayShutdown()
-{
-	GUObjectArray.RemoveUObjectDeleteListener(this);
-}
-
-template<typename T>
-void InitializeBuilders(TMap<FCSFieldName, T>& Map)
-{
-	for (auto It = Map.CreateIterator(); It; ++It)
-	{
-		It->Value->InitializeBuilder();
-	}
-}
-
-void FCSAssembly::BuildUnrealTypes()
-{
-	TRACE_CPUPROFILER_EVENT_SCOPE(FCSAssembly::BuildUnrealTypes);
-	
-	InitializeBuilders(Structs);
-	InitializeBuilders(Enums);
-	InitializeBuilders(Classes);
-	InitializeBuilders(Interfaces);
-}
-
-
-
-
-

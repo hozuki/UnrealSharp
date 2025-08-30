@@ -5,23 +5,20 @@
 #else
 #include "Engine/UserDefinedStruct.h"
 #endif
-
+#include "ManagedReferencesCollection.h"
+#include "CSManagedTypeInterface.h"
 #include "CSScriptStruct.generated.h"
 
-struct FCSharpStructInfo;
-
-UCLASS()
-class UCSScriptStruct : public UUserDefinedStruct
+UCLASS(MinimalAPI)
+class UCSScriptStruct : public UUserDefinedStruct, public ICSManagedTypeInterface
 {
 	GENERATED_BODY()
-
 public:
+	
+	void RecreateDefaults() { DefaultStructInstance.Recreate(this); }
 
-	UNREALSHARPCORE_API TSharedPtr<FCSharpStructInfo> GetStructInfo() const { return StructInfo; }
-
-	void RecreateDefaults();
-	void SetStructInfo(const TSharedPtr<FCSharpStructInfo>& InStructInfo);
-
-private:
-	TSharedPtr<FCSharpStructInfo> StructInfo;
+#if WITH_EDITORONLY_DATA
+	UPROPERTY(Transient)
+	FCSManagedReferencesCollection ManagedReferences;
+#endif
 };

@@ -1,13 +1,8 @@
 ﻿#include "FRotatorExporter.h"
 
-void UFRotatorExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
+void UFRotatorExporter::FromMatrix(FRotator* Rotator, const FMatrix& Matrix)
 {
-	EXPORT_FUNCTION(FromMatrix)
-}
-
-void UFRotatorExporter::FromMatrix(FRotator& Rotator, const FMatrix& Matrix)
-{
-	Rotator = Matrix.Rotator();
+	*Rotator = Matrix.Rotator();
 }
 
 

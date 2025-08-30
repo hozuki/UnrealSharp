@@ -1,11 +1,6 @@
 ﻿#include "UGameInstanceExporter.h"
 #include "UnrealSharpCore/CSManager.h"
 
-void UUGameInstanceExporter::ExportFunctions(FRegisterExportedFunction RegisterExportedFunction)
-{
-	EXPORT_FUNCTION(GetGameInstanceSubsystem)
-}
-
 void* UUGameInstanceExporter::GetGameInstanceSubsystem(UClass* SubsystemClass, UObject* WorldContextObject)
 {
 	if (!IsValid(WorldContextObject))
@@ -14,5 +9,5 @@ void* UUGameInstanceExporter::GetGameInstanceSubsystem(UClass* SubsystemClass, U
 	}
 	
 	UGameInstanceSubsystem* GameInstanceSubsystem = WorldContextObject->GetWorld()->GetGameInstance()->GetSubsystemBase(SubsystemClass);
-	return UCSManager::Get().FindManagedObject(GameInstanceSubsystem).GetPointer();
+	return UCSManager::Get().FindManagedObject(GameInstanceSubsystem);
 }

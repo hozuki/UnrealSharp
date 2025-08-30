@@ -1,13 +1,14 @@
 ﻿using Mono.Cecil;
 using Mono.Cecil.Rocks;
 using UnrealSharpWeaver.TypeProcessors;
+using UnrealSharpWeaver.Utilities;
 
 namespace UnrealSharpWeaver.MetaData;
 
 public class ClassMetaData : TypeReferenceMetadata
 {
     public TypeReferenceMetadata ParentClass { get; set; }
-    public List<PropertyMetaData>? Properties { get; set; }
+    public List<PropertyMetaData> Properties { get; set; }
     public List<FunctionMetaData> Functions { get; set; }
     public List<FunctionMetaData> VirtualFunctions { get; set; }
     public List<TypeReferenceMetadata> Interfaces { get; set; }
@@ -15,13 +16,20 @@ public class ClassMetaData : TypeReferenceMetadata
     public ClassFlags ClassFlags { get; set; }
     
     // Non-serialized for JSON
-    public bool HasProperties => Properties != null && Properties.Count > 0;
-    private readonly TypeDefinition ClassDefinition;
+    public bool HasProperties => Properties.Count > 0;
+    private readonly TypeDefinition _classDefinition;
     // End non-serialized
     
-    public ClassMetaData(TypeDefinition type) : base(type, WeaverHelper.UClassAttribute)
+    public ClassMetaData(TypeDefinition type) : base(type, TypeDefinitionUtilities.UClassAttribute)
     {
-        ClassDefinition = type;
+        _classDefinition = type;
+        
+        Properties = [];
+        Functions = [];
+        VirtualFunctions = [];
+        
+        ConfigCategory = string.Empty;
+        Interfaces = [];
         
         PopulateInterfaces();
         PopulateProperties();
@@ -39,7 +47,7 @@ public class ClassMetaData : TypeReferenceMetadata
             ClassFlags |= ClassFlags.DefaultConfig;
         }
 
-        if (WeaverHelper.IsChildOf(type, WeaverHelper.UActorComponentDefinition))
+        if (type.IsChildOf(WeaverImporter.Instance.UActorComponentDefinition))
         {
             TryAddMetaData("BlueprintSpawnableComponent", true);
         }
@@ -47,8 +55,8 @@ public class ClassMetaData : TypeReferenceMetadata
 
     private void AddConfigCategory()
     {
-        CustomAttribute? uClassAttribute = WeaverHelper.GetUClass(ClassDefinition);
-        CustomAttributeArgument? configCategoryProperty = WeaverHelper.FindAttributeField(uClassAttribute, nameof(ConfigCategory));
+        CustomAttribute uClassAttribute = _classDefinition.GetUClass()!;
+        CustomAttributeArgument? configCategoryProperty = uClassAttribute.FindAttributeField(nameof(ConfigCategory));
         if (configCategoryProperty != null)
         {
             ConfigCategory = (string) configCategoryProperty.Value.Value;
@@ -57,16 +65,16 @@ public class ClassMetaData : TypeReferenceMetadata
 
     private void PopulateProperties()
     {
-        if (ClassDefinition.Properties.Count == 0)
+        if (_classDefinition.Properties.Count == 0)
         {
             return;
         }
         
         Properties = [];
         
-        foreach (PropertyDefinition property in ClassDefinition.Properties)
+        foreach (PropertyDefinition property in _classDefinition.Properties)
         {
-            CustomAttribute? uPropertyAttribute = WeaverHelper.GetUProperty(property);
+            CustomAttribute? uPropertyAttribute = property.GetUProperty();
 
             if (uPropertyAttribute == null)
             {
@@ -85,7 +93,7 @@ public class ClassMetaData : TypeReferenceMetadata
 
     void PopulateFunctions()
     {
-        if (ClassDefinition.Methods.Count == 0)
+        if (_classDefinition.Methods.Count == 0)
         {
             return;
         }
@@ -93,9 +101,22 @@ public class ClassMetaData : TypeReferenceMetadata
         Functions = [];
         VirtualFunctions = [];
         
-        for (var i = ClassDefinition.Methods.Count - 1; i >= 0; i--)
+        for (var i = _classDefinition.Methods.Count - 1; i >= 0; i--)
         {
-            MethodDefinition method = ClassDefinition.Methods[i];
+            MethodDefinition method = _classDefinition.Methods[i];
+
+            if (method.HasParameters)
+            {
+                var paramNameSet = new HashSet<string>();
+                var uniqueNum = 0;
+                foreach (var param in method.Parameters)
+                {
+                    if (!paramNameSet.Add(param.Name))
+                    {
+                        param.Name = $"{param.Name}_{uniqueNum++}";
+                    }
+                }
+            }
 
             if (FunctionMetaData.IsAsyncUFunction(method))
             {
@@ -106,7 +127,7 @@ public class ClassMetaData : TypeReferenceMetadata
             bool isBlueprintOverride = FunctionMetaData.IsBlueprintEventOverride(method);
             bool isInterfaceFunction = FunctionMetaData.IsInterfaceFunction(method);
             
-            if (WeaverHelper.IsUFunction(method) && !isInterfaceFunction)
+            if (method.IsUFunction() && !isInterfaceFunction)
             {
                 if (isBlueprintOverride)
                 {
@@ -123,9 +144,16 @@ public class ClassMetaData : TypeReferenceMetadata
                 Functions.Add(functionMetaData);
             }
             
-            if (isBlueprintOverride || (isInterfaceFunction && method.GetBaseMethod().DeclaringType == ClassDefinition))
+            if (isBlueprintOverride || isInterfaceFunction && method.GetBaseMethod().DeclaringType == _classDefinition)
             {
-                VirtualFunctions.Add(new FunctionMetaData(method));
+                EFunctionFlags functionFlags = EFunctionFlags.None;
+                if (isInterfaceFunction)
+                {
+                    MethodDefinition interfaceFunction = FunctionMetaData.TryGetInterfaceFunction(method)!;
+                    functionFlags = interfaceFunction.GetFunctionFlags();
+                }
+                
+                VirtualFunctions.Add(new FunctionMetaData(method, false, functionFlags));
             }
         }
     }
@@ -137,18 +165,18 @@ public class ClassMetaData : TypeReferenceMetadata
     
     void PopulateInterfaces()
     {
-        if (ClassDefinition.Interfaces.Count == 0)
+        if (_classDefinition.Interfaces.Count == 0)
         {
             return;
         }
         
         Interfaces = [];
         
-        foreach (InterfaceImplementation? typeInterface in ClassDefinition.Interfaces)
+        foreach (InterfaceImplementation? typeInterface in _classDefinition.Interfaces)
         {
             TypeDefinition interfaceType = typeInterface.InterfaceType.Resolve();
 
-            if (interfaceType == WeaverHelper.IInterfaceType || !interfaceType.IsUInterface())
+            if (interfaceType == WeaverImporter.Instance.IInterfaceType || !interfaceType.IsUInterface())
             {
                 continue;
             }
