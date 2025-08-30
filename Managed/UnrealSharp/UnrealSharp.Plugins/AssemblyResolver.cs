@@ -9,13 +9,29 @@ public abstract class AssemblyResolver
     {
     }
 
+    private static bool ShouldUseSystemResolver()
+    {
+        var configValue = AppContext.GetData("DONT_USE_HOST_POLICY_RESOLVER");
+        if (configValue is string str)
+        {
+            if (str.ToLowerInvariant() is "true" or "1")
+            {
+                return false;
+            }
+        }
+
+        // Use .NET default resolver by default
+        return true;
+    }
+
     public abstract string? ResolveAssemblyToPath(AssemblyName assemblyName);
 
     public abstract string? ResolveUnmanagedDllToPath(string unmanagedDllName);
 
-    public static AssemblyResolver CreateHostPolicyResolver(string componentAssemblyPath)
+    public static AssemblyResolver CreateResolver(string componentAssemblyPath)
     {
-        return new HostPolicyAssemblyResolver(componentAssemblyPath);
+        var shouldSystemResolver = ShouldUseSystemResolver();
+        return shouldSystemResolver ? new HostPolicyAssemblyResolver(componentAssemblyPath) : new SimpleAssemblyResolver(componentAssemblyPath);
     }
 
     /// <summary>
@@ -39,11 +55,6 @@ public abstract class AssemblyResolver
         }
 
         private readonly AssemblyDependencyResolver _implementation;
-    }
-
-    public static AssemblyResolver CreateSimpleAssemblyResolver(string componentAssemblyPath)
-    {
-        return new SimpleAssemblyResolver(componentAssemblyPath);
     }
 
     /// <summary>

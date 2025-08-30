@@ -134,9 +134,11 @@ private:
 	void Initialize();
 	static void Shutdown() { Instance = nullptr; }
 
+#if !WITH_SHIPPED_DOTNET
 	load_assembly_and_get_function_pointer_fn InitializeNativeHost() const;
 
 	bool LoadRuntimeHost();
+#endif
 	bool InitializeDotNetRuntime();
 	bool LoadAllUserAssemblies();
 

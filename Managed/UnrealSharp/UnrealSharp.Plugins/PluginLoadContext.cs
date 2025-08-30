@@ -8,12 +8,12 @@ namespace UnrealSharp.Plugins;
 
 public class PluginLoadContext : AssemblyLoadContext
 {
-    public PluginLoadContext(string assemblyName, AssemblyDependencyResolver resolver, bool isCollectible) : base(assemblyName, isCollectible)
+    public PluginLoadContext(string assemblyName, AssemblyResolver resolver, bool isCollectible) : base(assemblyName, isCollectible)
     {
         _resolver = resolver;
     }
 
-    private readonly AssemblyDependencyResolver _resolver;
+    private readonly AssemblyResolver _resolver;
     private static readonly Dictionary<string, WeakReference<Assembly>> LoadedAssemblies = new();
     
     static PluginLoadContext()

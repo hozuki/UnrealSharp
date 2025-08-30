@@ -13,7 +13,8 @@ public class Plugin
         AssemblyPath = assemblyPath;
         
         string pluginLoadContextName = assemblyName.Name! + "_AssemblyLoadContext";
-        LoadContext = new PluginLoadContext(pluginLoadContextName, new AssemblyDependencyResolver(assemblyPath), isCollectible);
+        var resolver = AssemblyResolver.CreateResolver(assemblyPath);
+        LoadContext = new PluginLoadContext(pluginLoadContextName, resolver, isCollectible);
         WeakRefLoadContext = new WeakReference(LoadContext);
     }
     

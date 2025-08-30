@@ -251,7 +251,6 @@ bool UCSManager::InitializeDotNetRuntime()
 	}
 #else
 	load_assembly_and_get_function_pointer_fn LoadAssemblyAndGetFunctionPointer = InitializeNativeHost();
-#endif
 
 	if (!LoadAssemblyAndGetFunctionPointer)
 	{
@@ -271,6 +270,7 @@ bool UCSManager::InitializeDotNetRuntime()
 		UE_LOGFMT(LogUnrealSharp, Fatal, "Failed to load assembly: {0}", ErrorCode);
 		return false;
 	}
+#endif
 
 	// Entry point to C# to initialize UnrealSharp
 	if (!InitializeUnrealSharp(*UserWorkingDirectory,
@@ -415,6 +415,7 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 		"APP_CONTEXT_BASE_DIRECTORY",
 		"APP_PATHS",
 		"RUNTIME_IDENTIFIER",
+		"DONT_USE_HOST_POLICY_RESOLVER", // custom settings
 	};
 	constexpr int32 PropertyCount = UE_ARRAY_COUNT(PropertyNameMapping);
 
@@ -503,6 +504,12 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 
 		// RUNTIME_IDENTIFIER
 		PropValueArray.Add(TCHAR_TO_ANSI(FCSProcHelper::GetRuntimeIdentifier()));
+
+		// DONT_USE_HOST_POLICY_RESOLVER
+		{
+			const ANSICHAR* Value = "true";
+			PropValueArray.Add(Value);
+		}
 	}
 
 	check(PropValueArray.Num() == PropertyCount);
@@ -669,6 +676,7 @@ void UCSManager::TryInitializeDynamicSubsystems()
 	}
 }
 
+#if !WITH_SHIPPED_DOTNET
 load_assembly_and_get_function_pointer_fn UCSManager::InitializeNativeHost() const
 {
 #if WITH_EDITOR
@@ -751,6 +759,7 @@ load_assembly_and_get_function_pointer_fn UCSManager::InitializeNativeHost() con
 
 	return (load_assembly_and_get_function_pointer_fn)LoadAssemblyAndGetFunctionPointer;
 }
+#endif
 
 UCSAssembly* UCSManager::LoadAssemblyByPath(const FString& AssemblyPath, bool bIsCollectible)
 {
