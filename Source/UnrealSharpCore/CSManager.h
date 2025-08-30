@@ -254,6 +254,6 @@ private:
 
 #if !WITH_SHIPPED_DOTNET
 	void* RuntimeHost = nullptr;
-#enddif
+#endif
 //End
 };

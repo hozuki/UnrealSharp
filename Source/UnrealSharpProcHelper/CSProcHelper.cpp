@@ -63,14 +63,14 @@ bool FCSProcHelper::InvokeUnrealSharpBuildTool(const FString& BuildAction, const
 
 #endif
 
-#if WITH_SHIPPED_DOTNET
-
 void FCSProcHelper::NormalizeWindowsPathSlashes(FString& InOutFileOrDirPath)
 {
 #if PLATFORM_WINDOWS
 	InOutFileOrDirPath.ReplaceCharInline(TEXT('/'), TEXT('\\'));
 #endif
 }
+
+#if WITH_SHIPPED_DOTNET
 
 const TCHAR* FCSProcHelper::GetPathDelimiter()
 {

@@ -92,9 +92,9 @@ public:
 	// Get the name of the current managed version of the project
 	static FString GetUserManagedProjectName();
 
-#if WITH_SHIPPED_DOTNET
-
 	static void NormalizeWindowsPathSlashes(FString& InOutFileOrDirPath);
+
+#if WITH_SHIPPED_DOTNET
 
 	static const TCHAR* GetPathDelimiter();
 

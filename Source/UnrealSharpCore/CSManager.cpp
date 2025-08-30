@@ -259,13 +259,6 @@ bool UCSManager::InitializeDotNetRuntime()
 		return false;
 	}
 
-	const FString EntryPointClassName = TEXT("UnrealSharp.Plugins.Main, UnrealSharp.Plugins");
-	const FString EntryPointFunctionName = TEXT("InitializeUnrealSharp");
-
-	const FString UnrealSharpLibraryAssembly = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUnrealSharpPluginsPath());
-	const FString UserWorkingDirectory = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory());
-
-	FInitializeRuntimeHost InitializeUnrealSharp = nullptr;
 	const int32 ErrorCode = LoadAssemblyAndGetFunctionPointer(PLATFORM_STRING(*UnrealSharpLibraryAssembly),
 		PLATFORM_STRING(*EntryPointClassName),
 		PLATFORM_STRING(*EntryPointFunctionName),
@@ -590,7 +583,7 @@ void UCSManager::FCoreClrInstance::OnError(const char* Message)
 	UE_LOG(LogUnrealSharp, Error, TEXT("[CoreClr] %s"), *Msg);
 }
 
-#else
+#endif
 
 void UCSManager::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
