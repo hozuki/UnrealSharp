@@ -119,8 +119,13 @@ const FString& FCSProcHelper::GetCoreClrDllName()
 
 FString FCSProcHelper::GetCoreClrDllPath()
 {
+#if PLATFORM_ANDROID
+	FString CoreClrLibPath = GetCoreClrDllName();
+#else
 	FString CoreClrDir = GetCoreClrDirectory();
 	FString CoreClrLibPath = FPaths::Combine(CoreClrDir, GetCoreClrDllName());
+	CoreClrLibPath = FPaths::ConvertRelativePathToFull(CoreClrLibPath);
+#endif
 	return CoreClrLibPath;
 }
 
@@ -128,8 +133,13 @@ FString FCSProcHelper::GetCoreClrDirectory()
 {
 	static FString PlatformDirName = GetRuntimeIdentifier();
 
+#if PLATFORM_ANDROID
+	static FString EmptyString;
+	return EmptyString;
+#else
 	FString LibsDir = FPaths::Combine(GetPluginDirectory(), "Binaries", "Runtime", "Game", PlatformDirName);
 	return LibsDir;
+#endif
 }
 
 const TCHAR* FCSProcHelper::GetRuntimeIdentifier()
@@ -239,7 +249,11 @@ FString FCSProcHelper::GetRuntimeConfigPath()
 
 FString FCSProcHelper::GetUserAssemblyDirectory()
 {
+#if PLATFORM_ANDROID
+	return FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectContentDir(), "Managed"));
+#else
 	return FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), "Binaries", "Managed"));
+#endif
 }
 
 FString FCSProcHelper::GetUnrealSharpMetadataPath()

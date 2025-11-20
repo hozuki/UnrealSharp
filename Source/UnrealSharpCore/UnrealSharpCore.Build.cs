@@ -73,6 +73,8 @@ public class UnrealSharpCore : ModuleRules
 		{
 			PublishSolution(Path.Combine(_managedPath, "UnrealSharp"));
 		}
+		
+		AddPlatformDotnetRuntimeLibraries(Target);
 	}
 	
 	private void IncludeDotNetHeaders()
@@ -155,6 +157,55 @@ public class UnrealSharpCore : ModuleRules
 		{
 			Console.WriteLine($"Failed to publish solution: {projectRootDirectory}");
 		}
+	}
+
+	void AddPlatformDotnetRuntimeLibraries(ReadOnlyTargetRules target)
+	{
+		if (target.Platform == UnrealTargetPlatform.Android)
+		{
+			AddAndroidDotnetRuntimeLibraries(target);
+		}
+	}
+
+	void AddAndroidDotnetRuntimeLibraries(ReadOnlyTargetRules target)
+	{
+		// https://www.cnblogs.com/shiroe/p/15511343.html
+		// https://blog.csdn.net/weixin_41364246/article/details/133880323
+		
+		// https://forums.unrealengine.com/t/including-shared-object-library-in-android/57840
+
+		var archName = target.Architecture.ToString(); // x64, arm64
+		
+		string[] sharedLibraryFileNames =
+		{
+			"libmono-component-debugger.so",
+			"libmono-component-diagnostics_tracing.so",
+			"libmono-component-hot_reload.so",
+			"libmono-component-marshal-ilgen.so",
+			"libmonosgen-2.0.so",
+			"System.Private.CoreLib.dll",
+		};
+		
+		// This will place files into obb bundle
+		// RuntimeDependencies.Add(Path.Combine(PluginDirectory, "Dotnet", "android", archName, "*"), StagedFileType.SystemNonUFS);
+
+		foreach (var lib in sharedLibraryFileNames)
+		{
+			RuntimeDependencies.Add($"$(TargetOutputDir)/{lib}", Path.Combine(PluginDirectory, "Dotnet", "android", archName, lib), StagedFileType.SystemNonUFS);
+		}
+
+		// PublicRuntimeLibraryPaths.Add(Path.Combine(PluginDirectory, "Dotnet", "android", archName));
+		// foreach (var libraryFileName in sharedLibraryFileNames)
+		// {
+		// 	var dependencyName = Path.Combine(/*target.UEThirdPartyBinariesDirectory, */"Dotnet", "android", archName, libraryFileName);
+		// 	var baseName = libraryFileName.EndsWith(".so") ? Path.GetFileNameWithoutExtension(libraryFileName).Substring(3) : libraryFileName;
+		//
+		// 	// PublicAdditionalLibraries.Add($"\"{dependencyName}\"");
+		// 	PublicAdditionalLibraries.Add(dependencyName);
+		// }
+
+		var buildPath = Utils.MakePathRelativeTo(PluginDirectory, target.RelativeEnginePath);
+		AdditionalPropertiesForReceipt.Add("AndroidPlugin", Path.Combine(buildPath, "Dotnet", "AndroidPlugin_UPL.xml"));
 	}
 }
 

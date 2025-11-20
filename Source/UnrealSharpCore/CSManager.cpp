@@ -352,13 +352,16 @@ bool UCSManager::LoadAllUserAssemblies()
 
 bool UCSManager::FCoreClrBinding::Initialize()
 {
-	FString RuntimeHostPath = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDllPath());
+	FString RuntimeHostPath = FCSProcHelper::GetCoreClrDllPath();
 
-	if (!FPaths::FileExists(RuntimeHostPath))
+#if !PLATFORM_ANDROID
+	IPlatformFile& PhysPlatformFile = FPlatformFileManager::Get().GetPlatformPhysical();
+	if (!PhysPlatformFile.FileExists(*RuntimeHostPath))
 	{
 		UE_LOG(LogUnrealSharp, Error, TEXT("Couldn't find coreclr.dll at %s"), *RuntimeHostPath);
 		return false;
 	}
+#endif
 
 	RuntimeHost = FPlatformProcess::GetDllHandle(*RuntimeHostPath);
 
@@ -431,16 +434,31 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 
 		// TRUSTED_PLATFORM_ASSEMBLIES
 		{
-			FString BaseDir = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory());
+			TArray<FString> TPABaseDirs;
+
+#if PLATFORM_ANDROID
+			{
+				TPABaseDirs.Add(TEXT(".")); // "assets" dir in APK
+			}
+#else
+			{
+				FString BaseDir = FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory());
+				TPABaseDirs.Add(BaseDir);
+			}
+#endif
 
 			IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
 			// DLLs are flattened by default, so no need to recursively find files
 			TArray<FString> FoundFiles;
-			PlatformFile.FindFiles(FoundFiles, *BaseDir, TEXT(".dll"));
 
-			for (FString& FileName : FoundFiles)
+			for (const FString& BaseDir : TPABaseDirs)
 			{
-				FCSProcHelper::NormalizeWindowsPathSlashes(FileName);
+				PlatformFile.FindFiles(FoundFiles, *BaseDir, TEXT(".dll"));
+
+				for (FString& FileName : FoundFiles)
+				{
+					FCSProcHelper::NormalizeWindowsPathSlashes(FileName);
+				}
 			}
 
 			FString Value = FString::Join(FoundFiles, PathDelim);
@@ -451,8 +469,12 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 		{
 			TArray<FString> SearchDirs;
 
+#if PLATFORM_ANDROID
+			SearchDirs.Add(TEXT(".")); // "assets" dir in APK
+#else
 			SearchDirs.Add(FPaths::GetPath(FPlatformProcess::ExecutablePath()));
 			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory()));
+#endif
 			// TODO: add other search dirs according to settings
 
 			for (FString& DirName : SearchDirs)
@@ -469,7 +491,9 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 			TArray<FString> SearchDirs;
 
 			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory()));
+#if !PLATFORM_ANDROID
 			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory()));
+#endif
 
 			for (FString& DirName : SearchDirs)
 			{
@@ -491,7 +515,9 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 		{
 			TArray<FString> SearchDirs;
 			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetUserAssemblyDirectory()));
+#if !PLATFORM_ANDROID
 			SearchDirs.Add(FPaths::ConvertRelativePathToFull(FCSProcHelper::GetCoreClrDirectory()));
+#endif
 
 			for (FString& DirName : SearchDirs)
 			{
@@ -523,7 +549,12 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 		RawPropValuePtrs.Add(PropValuePtr);
 	}
 
-	FString ExePath = FPlatformProcess::ExecutablePath();
+	FString ExePath;
+#if PLATFORM_ANDROID
+	ExePath = TEXT("");
+#else
+	ExePath = FPlatformProcess::ExecutablePath();
+#endif
 	int32 HR = Binding.Coreclr_Initialize(
 		TCHAR_TO_ANSI(*ExePath),
 		"UnrealSharpDomain0",

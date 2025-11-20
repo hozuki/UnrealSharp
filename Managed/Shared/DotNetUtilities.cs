@@ -9,8 +9,10 @@ namespace UnrealSharp.Shared;
 
 public static class DotNetUtilities
 {
-	public const string DOTNET_MAJOR_VERSION = "9.0";
-	public const string DOTNET_MAJOR_VERSION_DISPLAY = "net" + DOTNET_MAJOR_VERSION;
+	public const int DotNetMajorVersion = 10;
+	public const int DotNetMinorVersion = 0;
+	public static readonly string DOTNET_MAJOR_VERSION = $"{DotNetMajorVersion}.{DotNetMinorVersion}";
+	public static readonly string DOTNET_MAJOR_VERSION_DISPLAY = "net" + DOTNET_MAJOR_VERSION;
 
     public static string FindDotNetExecutable()
     {
@@ -65,7 +67,7 @@ public static class DotNetUtilities
 
 	    string[] folderPaths = Directory.GetDirectories(dotNetSdkDirectory);
 
-	    string highestVersion = "0.0.0";
+	    Version highestVersion = new Version(0, 0, 0);
 
 	    foreach (string folderPath in folderPaths)
 	    {
@@ -76,23 +78,30 @@ public static class DotNetUtilities
 			    continue;
 		    }
 
-		    if (string.Compare(folderName, highestVersion, StringComparison.Ordinal) > 0)
+		    if (!Version.TryParse(folderName, out Version thisVersion))
 		    {
-			    highestVersion = folderName;
+			    Console.WriteLine($"Warning: folder name '{folderName}' (in {dotNetSdkDirectory}) is not a valid version string.");
+			    continue;
+		    }
+
+		    if (thisVersion > highestVersion)
+		    {
+			    highestVersion = thisVersion;
 		    }
 	    }
 
-	    if (highestVersion == "0.0.0")
+	    if (highestVersion is { Major: 0, Minor: 0 })
 	    {
 		    throw new Exception("Failed to find the latest .NET SDK version.");
 	    }
 
-	    if (!highestVersion.StartsWith(DOTNET_MAJOR_VERSION))
+	    Version requiredVersion = new Version(DotNetMajorVersion, DotNetMinorVersion);
+	    if (highestVersion < requiredVersion)
 	    {
 		    throw new Exception($"Failed to find the latest .NET SDK version. Expected version to start with {DOTNET_MAJOR_VERSION} but found: {highestVersion}");
 	    }
 
-	    return Path.Combine(dotNetSdkDirectory, highestVersion);
+	    return Path.Combine(dotNetSdkDirectory, highestVersion.ToString());
     }
 
     public static void BuildSolution(string projectRootDirectory, string managedBinariesPath)
