@@ -20,6 +20,15 @@
 #include "TypeGenerator/Register/TypeInfo/CSClassInfo.h"
 #include "Utils/CSClassUtilities.h"
 
+#if PLATFORM_ANDROID
+#include "Platforms/CSAndroidPlatformHelpers.h"
+#endif
+
+#if WITH_MONO
+#include <mono/metadata/image.h>
+#include <mono/metadata/assembly.h>
+#endif
+
 #ifdef _WIN32
 	#define PLATFORM_STRING(string) string
 #elif defined(__unix__)
@@ -387,9 +396,161 @@ bool UCSManager::FCoreClrBinding::Initialize()
 
 	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("coreclr_execute_assembly"));
 	Coreclr_Execute_Assembly = reinterpret_cast<coreclr_execute_assembly_ptr>(Func);
+	
+#if WITH_MONO
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("mono_install_assembly_preload_hook"));
+	Mono_Install_Assembly_Preload_Hook = reinterpret_cast<mono_install_assembly_preload_hook_ptr>(Func);
 
-	return Coreclr_Initialize && Coreclr_Shutdown_2 && Coreclr_Create_Delegate && Coreclr_Execute_Assembly;
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("mono_assembly_name_get_name"));
+	Mono_Assembly_Name_Get_Name = reinterpret_cast<mono_assembly_name_get_name_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("mono_image_open_from_data_full"));
+	Mono_Image_Open_From_Data_Full = reinterpret_cast<mono_image_open_from_data_full_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("mono_image_addref"));
+	Mono_Image_Addref = reinterpret_cast<mono_image_addref_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("mono_image_close"));
+	Mono_Image_Close = reinterpret_cast<mono_image_close_ptr>(Func);
+
+	Func = FPlatformProcess::GetDllExport(RuntimeHost, TEXT("mono_assembly_load_from_full"));
+	Mono_Assembly_Load_From_Full = reinterpret_cast<mono_assembly_load_from_full_ptr>(Func);
+#endif
+
+	return Coreclr_Initialize && Coreclr_Shutdown_2 && Coreclr_Create_Delegate && Coreclr_Execute_Assembly
+#if WITH_MONO
+		&& Mono_Install_Assembly_Preload_Hook && Mono_Assembly_Name_Get_Name && Mono_Image_Open_From_Data_Full && Mono_Image_Addref && Mono_Image_Close && Mono_Assembly_Load_From_Full
+#endif
+	;
 }
+
+#if WITH_MONO
+// https://www.cnblogs.com/eniac1946/p/7485173.html
+MonoAssembly* UCSManager::OnMonoAssemblyPreload(MonoAssemblyName* AssemblyName, char** AssembliesPath, void* UserData)
+{
+	if (AssemblyName == nullptr)
+	{
+		return nullptr;
+	}
+	UCSManager& Manager = UCSManager::Get();
+
+	const char* AssemblyNameStr = Manager.CoreClrBinding.Mono_Assembly_Name_Get_Name(AssemblyName);
+	FString WideAssemblyName = AssemblyNameStr;
+
+	if (WideAssemblyName.EndsWith(TEXT(".dll")))
+	{
+		WideAssemblyName.MidInline(0, WideAssemblyName.Len() - 4);
+	}
+
+	static const FString SystemCoreAssemblies[] =
+	{
+		TEXT("System.Private.CoreLib"), // this is a semi-native library and must be used immediately when initializing .NET runtime
+	};
+
+	bool bIsSystemCoreAssembly = false;
+	for (const FString& KnownAsmName : SystemCoreAssemblies)
+	{
+		if (WideAssemblyName.Equals(KnownAsmName))
+		{
+			bIsSystemCoreAssembly = true;
+			break;
+		}
+	}
+
+	FString ExpectedFileLocation;
+	TArray<uint8> LoadedImageData;
+
+	if (bIsSystemCoreAssembly)
+	{
+#if PLATFORM_ANDROID
+		static const TCHAR* ArchName =
+#if PLATFORM_ANDROID_X64
+			TEXT("x86_64")
+#elif PLATFORM_ANDROID_ARM64
+			TEXT("arm64-v8a")
+#elif PLATFORM_ANDROID_X86
+			TEXT("x86")
+#elif PLATFORM_ANDROID_ARM
+			TEXT("armeabi-v7a")
+#else
+#error Unknown Android platform architecture
+#endif
+		;
+
+		ExpectedFileLocation = FString::Printf(TEXT("Managed/%s/%s.dll"), ArchName, *WideAssemblyName); // Load the file in `assets` directory in the APK (TODO: if failed, search in more user locations)
+
+		if (!FCSAndroidPlatformHelpers::LoadApkAssetToArray(ExpectedFileLocation, LoadedImageData))
+		{
+#if !UE_BUILD_SHIPPING
+			UE_LOG(LogUnrealSharp, Warning, TEXT("[MonoPreload] Failed to find core assembly '%s' at '%s', skipping"), *WideAssemblyName, *ExpectedFileLocation);
+#endif
+			return nullptr;
+		}
+#else
+#error Not implemented yet
+#endif
+	}
+	else
+	{
+#if PLATFORM_ANDROID
+		ExpectedFileLocation = FPaths::ProjectContentDir() / FString::Printf(TEXT("Managed/%s.dll"), *WideAssemblyName); // TODO: better searching;
+
+		IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+		if (!PlatformFile.FileExists(*ExpectedFileLocation))
+		{
+#if !UE_BUILD_SHIPPING
+			UE_LOG(LogUnrealSharp, Warning, TEXT("[MonoPreload] Failed to find assembly '%s' at '%s', skipping"), *WideAssemblyName, *ExpectedFileLocation);
+#endif
+			return nullptr;
+		}
+
+		if (!FFileHelper::LoadFileToArray(LoadedImageData, *ExpectedFileLocation))
+		{
+#if !UE_BUILD_SHIPPING
+			UE_LOG(LogUnrealSharp, Error, TEXT("[MonoPreload] Failed to load image data '%s' at '%s'"), *WideAssemblyName, *ExpectedFileLocation);
+#endif
+			return nullptr;
+		}
+#else
+#error Not implemented yet
+#endif
+	}
+
+	MonoImageOpenStatus ImageOpenStatus = MONO_IMAGE_OK;
+	MonoImage* Image = Manager.CoreClrBinding.Mono_Image_Open_From_Data_Full(reinterpret_cast<char*>(LoadedImageData.GetData()), LoadedImageData.Num(), true, &ImageOpenStatus, false);
+
+	if (!(Image != nullptr && ImageOpenStatus == MONO_IMAGE_OK))
+	{
+#if !UE_BUILD_SHIPPING
+		UE_LOG(LogUnrealSharp, Error, TEXT("[MonoPreload] Failed to open image '%s' at '%s', skipping"), *WideAssemblyName, *ExpectedFileLocation);
+#endif
+		return nullptr;
+	}
+
+	// Manager.CoreClrBinding.Mono_Image_Addref(Image);
+
+	MonoAssembly* Assembly = nullptr;
+	{
+		FString DllName = FString::Printf(TEXT("%s.dll"), *WideAssemblyName);
+		Assembly = Manager.CoreClrBinding.Mono_Assembly_Load_From_Full(Image, TCHAR_TO_UTF8(*DllName), &ImageOpenStatus, false);
+	}
+
+	if (!(Assembly != nullptr && ImageOpenStatus == MONO_IMAGE_OK))
+	{
+		Manager.CoreClrBinding.Mono_Image_Close(Image);
+#if !UE_BUILD_SHIPPING
+		UE_LOG(LogUnrealSharp, Error, TEXT("[MonoPreload] Failed to load assembly '%s' at '%s'"), *WideAssemblyName, *ExpectedFileLocation);
+#endif
+		return nullptr;
+	}
+
+#if !UE_BUILD_SHIPPING
+	UE_LOG(LogUnrealSharp, Log, TEXT("[MonoPreload] Loaded assembly '%s' at '%s'"), *WideAssemblyName, *ExpectedFileLocation);
+#endif
+
+	return Assembly;
+}
+#endif
 
 UCSManager::FCoreClrInstance::FCoreClrInstance(const FCoreClrBinding& InBinding)
 	: Binding(InBinding)
@@ -426,6 +587,10 @@ int32 UCSManager::FCoreClrInstance::Initialize()
 	{
 		Binding.Coreclr_Set_Error_Writer(&FCoreClrInstance::OnError);
 	}
+
+#if WITH_MONO
+	Binding.Mono_Install_Assembly_Preload_Hook(&UCSManager::OnMonoAssemblyPreload, nullptr);
+#endif
 
 	TArray<FAnsiString> PropValueArray;
 

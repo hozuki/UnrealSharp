@@ -6,6 +6,7 @@
 #include "Misc/Paths.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/DefaultValueHelper.h"
 
 #if WITH_EDITOR
 
@@ -175,33 +176,145 @@ FString FCSProcHelper::GetLatestHostFxrPath()
 	TArray<FString> Folders;
 	IFileManager::Get().FindFiles(Folders, *(HostFxrRoot / "*"), true, true);
 
-	FString HighestVersion = "0.0.0";
+	class FSemVer
+	{
+	public:
+		static bool TryParse(const FString& S, FSemVer& OutResult)
+		{
+			FString Left, Right;
+			FSemVer Result;
+			static FString Sep = TEXT(".");
+
+			if (!S.Split(Sep, &Left, &Right))
+			{
+				if (!FDefaultValueHelper::ParseInt(S, Result.Major))
+				{
+					return false;
+				}
+				OutResult = Result;
+				return true;
+			}
+
+			if (!FDefaultValueHelper::ParseInt(Left, Result.Major))
+			{
+				return false;
+			}
+
+			if (!Right.Split(Sep, &Left, &Right))
+			{
+				if (!FDefaultValueHelper::ParseInt(Right, Result.Minor))
+				{
+					return false;
+				}
+				OutResult = Result;
+				return true;
+			}
+
+			if (!FDefaultValueHelper::ParseInt(Left, Result.Minor))
+			{
+				return false;
+			}
+			if (!FDefaultValueHelper::ParseInt(Right, Result.Revision))
+			{
+				return false;
+			}
+
+			OutResult = Result;
+			return true;
+		}
+		
+		FSemVer()
+		{
+		}
+		
+		FSemVer(int32 InMajor, int32 InMinor)
+			: FSemVer(InMajor, InMinor, 0)
+		{
+		}
+
+		FSemVer(int32 InMajor, int32 InMinor, int32 InRevision)
+			: Major(InMajor)
+			, Minor(InMinor)
+			, Revision(InRevision)
+		{
+		}
+
+		bool operator<(const FSemVer& Other) const
+		{
+			if (Major < Other.Major) return true;
+			if (Major > Other.Major) return false;
+			if (Minor < Other.Minor) return true;
+			if (Minor > Other.Minor) return false;
+			return Revision < Other.Revision;
+		}
+		bool operator<=(const FSemVer& Other) const
+		{
+			return *this < Other || *this == Other;
+		}
+		bool operator>(const FSemVer& Other) const
+		{
+			return !(*this <= Other);
+		}
+		bool operator>=(const FSemVer& Other) const
+		{
+			return !(*this < Other);
+		}
+		bool operator==(const FSemVer& Other) const
+		{
+			return Major == Other.Major && Minor == Other.Minor && Revision == Other.Revision;
+		}
+		bool operator!=(const FSemVer& Other) const
+		{
+			return !(*this == Other);
+		}
+		
+		FString ToString() const
+		{
+			return FString::Printf(TEXT("%d.%d.%d"), Major, Minor, Revision);
+		}
+
+	private:
+		int32 Major = 0;
+		int32 Minor = 0;
+		int32 Revision = 0;
+	};
+
+	static const FSemVer ZeroVer;
+	static const FSemVer MinReqVer { DOTNET_MAJOR_VERSION_MAJOR, DOTNET_MAJOR_VERSION_MINOR };
+
+	FSemVer HighestVersion;
+	FString HighestVersionFolder;
 	for (const FString &Folder : Folders)
 	{
-		if (Folder > HighestVersion)
+		FSemVer FolderVer;
+		if (FSemVer::TryParse(Folder, FolderVer))
 		{
-			HighestVersion = Folder;
+			if (FolderVer > HighestVersion)
+			{
+				HighestVersion = FolderVer;
+				HighestVersionFolder = Folder;
+			}
 		}
 	}
 
-	if (HighestVersion == "0.0.0")
+	if (HighestVersion == ZeroVer)
 	{
 		UE_LOG(LogUnrealSharpProcHelper, Fatal, TEXT("Failed to find hostfxr version in %s"), *HostFxrRoot);
 		return "";
 	}
 
-	if (HighestVersion < DOTNET_MAJOR_VERSION)
+	if (HighestVersion < MinReqVer)
 	{
-		UE_LOG(LogUnrealSharpProcHelper, Fatal, TEXT("Hostfxr version %s is less than the required version %s"), *HighestVersion, TEXT(DOTNET_MAJOR_VERSION));
+		UE_LOG(LogUnrealSharpProcHelper, Fatal, TEXT("Hostfxr version %s is less than the required version %s"), *HighestVersion.ToString(), *MinReqVer.ToString());
 		return "";
 	}
 
 #ifdef _WIN32
-	return FPaths::Combine(HostFxrRoot, HighestVersion, HOSTFXR_WINDOWS);
+	return FPaths::Combine(HostFxrRoot, HighestVersionFolder, HOSTFXR_WINDOWS);
 #elif defined(__APPLE__)
-	return FPaths::Combine(HostFxrRoot, HighestVersion, HOSTFXR_MAC);
+	return FPaths::Combine(HostFxrRoot, HighestVersionFolder, HOSTFXR_MAC);
 #else
-	return FPaths::Combine(HostFxrRoot, HighestVersion, HOSTFXR_LINUX);
+	return FPaths::Combine(HostFxrRoot, HighestVersionFolder, HOSTFXR_LINUX);
 #endif
 }
 

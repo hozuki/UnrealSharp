@@ -1,6 +1,8 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using UnrealBuildTool;
 
 public class UnrealSharpCore : ModuleRules
@@ -33,6 +35,7 @@ public class UnrealSharpCore : ModuleRules
 			{
 				"CoreUObject",
 				"Engine",
+				"ApplicationCore",
 				"Slate",
 				"SlateCore", 
 				"Boost", 
@@ -174,38 +177,61 @@ public class UnrealSharpCore : ModuleRules
 		
 		// https://forums.unrealengine.com/t/including-shared-object-library-in-android/57840
 
-		var archName = target.Architecture.ToString(); // x64, arm64
+		// https://forums.unrealengine.com/t/error-loading-a-library-for-mac-universal-build-logic-needs-to-be-updated/1856400
+		List<string> archNames = new List<string>();
+
+		if (target.Architectures.Contains(UnrealArch.Arm64))
+		{
+			archNames.Add("arm64-v8a");
+		}
+
+		if (target.Architectures.Contains(UnrealArch.X64))
+		{
+			archNames.Add("x86_64");
+		}
 		
-		string[] sharedLibraryFileNames =
+		string[] monoRuntimeLibs =
 		{
 			"libmono-component-debugger.so",
 			"libmono-component-diagnostics_tracing.so",
 			"libmono-component-hot_reload.so",
 			"libmono-component-marshal-ilgen.so",
 			"libmonosgen-2.0.so",
-			"System.Private.CoreLib.dll",
+			// "System.Private.CoreLib.dll",
 		};
 		
-		// This will place files into obb bundle
-		// RuntimeDependencies.Add(Path.Combine(PluginDirectory, "Dotnet", "android", archName, "*"), StagedFileType.SystemNonUFS);
-
-		foreach (var lib in sharedLibraryFileNames)
+		string[] bclRuntimeLibs =
 		{
-			RuntimeDependencies.Add($"$(TargetOutputDir)/{lib}", Path.Combine(PluginDirectory, "Dotnet", "android", archName, lib), StagedFileType.SystemNonUFS);
+			"libSystem.Globalization.Native.so",
+            "libSystem.IO.Compression.Native.so",
+            "libSystem.IO.Ports.Native.so",
+            "libSystem.Native.so",
+            "libSystem.Security.Cryptography.Native.Android.so",
+		};
+
+		// System.Private.CoreLib.dll cannot be added to the runtime libraries (RuntimeDependencies),
+		// otherwise it will be staged, and placed at /(App)/Binaries/Android in the packaged OBB.
+		// This DLL will be copied to /libs/(Arch) in APK, in UPL XML.
+
+		foreach (var archName in archNames)
+		{
+			foreach (var libFileName in monoRuntimeLibs.Concat(bclRuntimeLibs))
+			{
+				var sourceDllPath = Path.Combine(PluginDirectory, "Dotnet", "android", "libs", archName, libFileName);
+				var targetDllPath = $"$(TargetOutputDir)/{archName}/{libFileName}";
+				AddNativeRuntimeLibrary(sourceDllPath, targetDllPath, StagedFileType.SystemNonUFS);
+			}
 		}
 
-		// PublicRuntimeLibraryPaths.Add(Path.Combine(PluginDirectory, "Dotnet", "android", archName));
-		// foreach (var libraryFileName in sharedLibraryFileNames)
-		// {
-		// 	var dependencyName = Path.Combine(/*target.UEThirdPartyBinariesDirectory, */"Dotnet", "android", archName, libraryFileName);
-		// 	var baseName = libraryFileName.EndsWith(".so") ? Path.GetFileNameWithoutExtension(libraryFileName).Substring(3) : libraryFileName;
-		//
-		// 	// PublicAdditionalLibraries.Add($"\"{dependencyName}\"");
-		// 	PublicAdditionalLibraries.Add(dependencyName);
-		// }
-
 		var buildPath = Utils.MakePathRelativeTo(PluginDirectory, target.RelativeEnginePath);
-		AdditionalPropertiesForReceipt.Add("AndroidPlugin", Path.Combine(buildPath, "Dotnet", "AndroidPlugin_UPL.xml"));
+		AdditionalPropertiesForReceipt.Add("AndroidPlugin", Path.Combine(buildPath, "Dotnet", "android", "AndroidPlugin_UPL.xml"));
+	}
+
+	void AddNativeRuntimeLibrary(string sourceDllPath, string targetDllPath, StagedFileType fileType = StagedFileType.NonUFS)
+	{
+		// var dllFileName = Path.GetFileName(sourceDllPath);
+		// PublicDelayLoadDLLs.Add(dllFileName);
+		RuntimeDependencies.Add(targetDllPath, sourceDllPath, fileType);
 	}
 }
 

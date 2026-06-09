@@ -3,6 +3,9 @@
 #include "CoreMinimal.h"
 #if WITH_SHIPPED_DOTNET
 #include <coreclrhost.h>
+#if WITH_MONO
+#include <mono/metadata/assembly.h>
+#endif
 #else
 #include <coreclr_delegates.h>
 #include <hostfxr.h>
@@ -209,9 +212,27 @@ private:
 		coreclr_shutdown_2_ptr Coreclr_Shutdown_2 = nullptr;
 		coreclr_create_delegate_ptr Coreclr_Create_Delegate = nullptr;
 		coreclr_execute_assembly_ptr Coreclr_Execute_Assembly = nullptr;
+#if WITH_MONO
+		typedef void(*mono_install_assembly_preload_hook_ptr)(MonoAssemblyPreLoadFunc func, void* user_data);
+		mono_install_assembly_preload_hook_ptr Mono_Install_Assembly_Preload_Hook = nullptr;
+		typedef const char*(*mono_assembly_name_get_name_ptr)(MonoAssemblyName *aname);
+		mono_assembly_name_get_name_ptr Mono_Assembly_Name_Get_Name = nullptr;
+		typedef MonoImage*(*mono_image_open_from_data_full_ptr)(char *data, uint32_t data_len, mono_bool need_copy, MonoImageOpenStatus *status, mono_bool refonly);
+		mono_image_open_from_data_full_ptr Mono_Image_Open_From_Data_Full = nullptr;
+		typedef void(*mono_image_addref_ptr)(MonoImage *image);
+		mono_image_addref_ptr Mono_Image_Addref = nullptr;
+		typedef void(*mono_image_close_ptr)(MonoImage *image);
+		mono_image_close_ptr Mono_Image_Close = nullptr;
+		typedef MonoAssembly*(*mono_assembly_load_from_full_ptr)(MonoImage *image, const char *fname, MonoImageOpenStatus *status, mono_bool refonly);
+		mono_assembly_load_from_full_ptr Mono_Assembly_Load_From_Full = nullptr;
+#endif
 	};
 
 	FCoreClrBinding CoreClrBinding;
+	
+#if WITH_MONO
+	static MonoAssembly* OnMonoAssemblyPreload(MonoAssemblyName* AssemblyName, char** AssembliesPath, void* UserData);
+#endif
 
 	class FCoreClrInstance
 	{

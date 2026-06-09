@@ -34,8 +34,20 @@ public class UnrealSharpProcHelper : ModuleRules
             UseShippedDotnetRuntime = false;
         }
 
-        PublicDefinitions.Add($"WITH_MONO={(DotnetRuntimeIsMonoFlavor ? "1" : "0")}");
-        PublicDefinitions.Add($"WITH_SHIPPED_DOTNET={(UseShippedDotnetRuntime ? "1" : "0")}");
+        bool bWithMono = DotnetRuntimeIsMonoFlavor;
+        if (Target.Platform == UnrealTargetPlatform.Win64)
+        {
+            bWithMono = false;
+        }
+
+        bool bUseShippedRuntime = UseShippedDotnetRuntime;
+        if (Target.bBuildEditor)
+        {
+            bUseShippedRuntime = false;
+        }
+
+        PublicDefinitions.Add($"WITH_MONO={(bWithMono ? "1" : "0")}");
+        PublicDefinitions.Add($"WITH_SHIPPED_DOTNET={(bUseShippedRuntime ? "1" : "0")}");
     }
 
     /// <summary>

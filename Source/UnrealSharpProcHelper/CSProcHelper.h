@@ -23,6 +23,9 @@ enum class EDotNetBuildConfiguration : uint64
 #define HOSTFXR_LINUX "libhostfxr.so"
 #endif
 #define DOTNET_MAJOR_VERSION "10.0.0"
+#define DOTNET_MAJOR_VERSION_MAJOR (10)
+#define DOTNET_MAJOR_VERSION_MINOR (0)
+#define DOTNET_MAJOR_VERSION_REVISION (0)
 
 class UNREALSHARPPROCHELPER_API FCSProcHelper final
 {

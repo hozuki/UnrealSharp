@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- steps to add to build additions -->
+<root xmlns:android="http://schemas.android.com/apk/res/android">
+	<!-- init section is always evaluated once per architecture -->
+	<init>
+	    <setBool result="bSupported" value="false"/>
+        <isArch arch="arm64-v8a">
+            <setBool result="bSupported" value="true"/>
+        </isArch>
+        <isArch arch="x86_64">
+            <setBool result="bSupported" value="true"/>
+        </isArch>
+        <log text="UnrealSharp Android Native Libraries init: arch=$S(Architecture)" />
+	</init>
+
+    <!-- Force to discard these permissions even in non-shipping builds. -->
+    <androidManifestUpdates>
+        <removePermission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+        <removePermission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+        <removePermission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    </androidManifestUpdates>
+
+    <resourceCopies>
+        <copyDir src="$S(PluginDir)/libs/$S(Architecture)/"
+                 dst="$S(BuildDir)/libs/$S(Architecture)/" />
+        <!-- <copyFile src="$S(PluginDir)/dlls/$S(Architecture)/System.Private.CoreLib.dll" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/resources/lib/$S(Architecture)/System.Private.CoreLib.dll" /> -->
+    </resourceCopies>
+
+	<!-- optional files or directories to copy to Intermediate/Android/APK -->
+	<gradleCopies>
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libmono-component-debugger.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libmono-component-debugger.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libmono-component-diagnostics_tracing.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libmono-component-diagnostics_tracing.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libmono-component-hot_reload.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libmono-component-hot_reload.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libmono-component-marshal-ilgen.so.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libmono-component-marshal-ilgen.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libmonosgen-2.0.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libmonosgen-2.0.so" /> -->
+
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libSystem.Globalization.Native.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libSystem.Globalization.Native.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libSystem.IO.Compression.Native.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libSystem.IO.Compression.Native.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libSystem.IO.Ports.Native.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libSystem.IO.Ports.Native.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libSystem.Native.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libSystem.Native.so" /> -->
+        <!-- <copyFile src="$S(PluginDir)/libs/$S(Architecture)/libSystem.Security.Cryptography.Native.Android.so" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/libs/$S(Architecture)/libSystem.Security.Cryptography.Native.Android.so" /> -->
+
+        <!-- <copyDir src="$S(PluginDir)/libs/$S(Architecture)/" -->
+                 <!-- dst="$S(BuildDir)/libs/$S(Architecture)/" /> -->
+        <!-- <copyFile src="$S(PluginDir)/dlls/$S(Architecture)/System.Private.CoreLib.dll" -->
+                  <!-- dst="$S(BuildDir)/gradle/app/src/main/resources/lib/$S(Architecture)/System.Private.CoreLib.dll" /> -->
+        <copyFile src="$S(PluginDir)/dlls/$S(Architecture)/System.Private.CoreLib.dll"
+                  dst="$S(BuildDir)/gradle/app/src/main/resources/assets/Managed/$S(Architecture)/System.Private.CoreLib.dll" />
+
+        <copyFile src="$S(PluginDir)/jar/libSystem.Security.Cryptography.Native.Android.jar"
+                  dst="$S(BuildDir)/gradle/app/libs/libSystem.Security.Cryptography.Native.Android.jar" />
+	</gradleCopies>
+
+    <!-- Tell Gradle to include the local JAR -->
+    <buildGradleAdditions>
+        <insert>
+            dependencies {
+                implementation files('libs/libSystem.Security.Cryptography.Native.Android.jar')
+            }
+        </insert>
+    </buildGradleAdditions>
+</root>
